@@ -57,6 +57,9 @@ def evaluate(meeting, measurement, grid):
         "ref_speakers": score["ref_speakers"],
         "output_speakers": len(speakers),
         "count_matches": correct,
+        "time_matched_speakers": score["time_matched_speakers"],
+        "mutual_best_speakers": score["mutual_best_speakers"],
+        "min_speaker_recall_pct": score["min_speaker_recall_pct"],
         "integrity": integrity,
         "units": score["units"],
         "edits": score["edits"],
@@ -80,7 +83,10 @@ def choose(rows):
         groups.setdefault((row["input_group"], row["config"]), []).append(row)
     candidates = []
     for (index, config), group in groups.items():
-        if not all(t["count_matches"] and t["integrity"] for t in group):
+        if not all(
+            t["count_matches"] and t["integrity"] and t["time_matched_speakers"] == t["ref_speakers"]
+            for t in group
+        ):
             continue
         errors = tuple(max(t[k] for t in group) for k in ("edits", "speaker_edits", "der_error_s"))
         wall = statistics.median(t["outer_wall_s"] for t in group)

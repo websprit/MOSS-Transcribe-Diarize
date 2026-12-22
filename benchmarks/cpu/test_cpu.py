@@ -1229,6 +1229,7 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
             audio_s=720, annotated_s=710, units=1200, input_group=1,
             config="2x4x8", chunk_seconds=30, edits=20, speaker_edits=24,
             der_error_s=12, outer_wall_s=100, count_matches=True, integrity=True,
+            time_matched_speakers=3, ref_speakers=3,
         )
         better = dict(base, input_group=2, chunk_seconds=60, edits=16, outer_wall_s=120)
         self.assertEqual(choose([base, better])["chunk_seconds"], 60)
@@ -1242,6 +1243,9 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
             failed = dict(better, **{key: False})
             self.assertIsNone(choose([better, failed]))
             self.assertEqual(choose([base, better, failed])["input_group"], 1)
+        split = dict(better, time_matched_speakers=2)
+        self.assertIsNone(choose([split]))
+        self.assertEqual(choose([base, split])["input_group"], 1)
         with self.assertRaises(ValueError):
             choose([base, dict(better, audio_s=820)])
 
@@ -1325,6 +1329,22 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
             {"start": 1, "end": 3, "speaker": "B", "text": "乙"},
         ]
         renamed = [dict(ref[0], speaker="Y"), dict(ref[1], speaker="X")]
+        ok = score(ref, renamed)
+        self.assertEqual(ok["time_matched_speakers"], 2)
+        self.assertEqual(ok["mutual_best_speakers"], 2)
+        self.assertEqual(ok["min_speaker_recall_pct"], 100)
+        split = [dict(renamed[0], end=0.5), dict(renamed[1], start=0.5, end=1)]
+        wrong = score(ref, split)
+        self.assertEqual(wrong["ref_speakers"], wrong["hyp_speakers"])
+        self.assertEqual(wrong["time_matched_speakers"], 1)
+        self.assertEqual(wrong["min_speaker_recall_pct"], 0)
+        self.assertEqual(wrong["mutual_best_speakers"], 0)
+        self.assertEqual(score(ref, [])["time_matched_speakers"], 0)
+        # Simultaneous annotations for a single voice count only once.
+        partial = score(ref + [ref[1]], [renamed[0], dict(renamed[1], start=2)])
+        self.assertEqual(partial["time_matched_speakers"], 2)
+        self.assertEqual(partial["min_speaker_recall_pct"], 50)
+        self.assertEqual(partial["mutual_best_speakers"], 1)
         self.assertEqual(rates([score(ref, renamed)]), {"cer": 0, "cpcer": 0, "der": 0})
         self.assertEqual(
             rates([score(ref, renamed[:1])]),
