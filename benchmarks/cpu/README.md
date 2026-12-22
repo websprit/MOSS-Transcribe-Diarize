@@ -203,6 +203,12 @@ done
 
 `--continuous` 另从 [MS-Bench](https://huggingface.co/datasets/ASLP-lab/MS-Bench/tree/cfdd0f6fca0dd8d4391788a8dd2bd39b08c15ef6) 的 4 人英语对话 S01 取前 3600 秒，输出 `s01-1h.wav`。输入未经拼接，声纹聚类覆盖这一小时。标注文件是 `S01.TextGrid`。评分脚本的 `cer`、`cpcer` 对该文件按连续英文数字串计算，与中文字符错误率分开解释。
 
+用 `python "$BENCH/meeting_report.py" transcript.json reference.TextGrid` 离线复核。输入为 `run.py` 保存的整场 JSON 和同一时间原点的 TextGrid。报告仅含计数与错误率。
+
+- `full` 保留原评分口径，包含插入、删除、替换次数和 DER 的漏检、误检、混淆秒数。重叠语音计入，边界容差为零。
+- S01 的 `[laughs]`、`[noise]`、`[inaudible 时间]` 会被普通分词器拆成字词或数字。`lexical` 额外对两侧剔除这些事件字符串后计分，保留同段可辨认的词。DER 仍以原始发言时段为准。
+- 若标注结束早于音频，另报 `annotated`。它排除整段都在标注末端之后的预测，对横跨末端的段只裁时间、保留该段文字。报告列出两类段数。原始转写和基准计时不变。
+
 连续中文压力测试使用 [LongAudioSpan 的三条长录音](https://huggingface.co/datasets/holvan/LongAudioSpan/blob/4c9956be3e4fb99e9050b7f09d059786cc789916/metadata/media/native/L.jsonl)。请遵守[研究评测用途和音频限制](https://huggingface.co/datasets/holvan/LongAudioSpan#license-and-data-use)。本包不分发这些录音或转写。已有获准使用的原始文件时，在仓库根目录指定解出的原始 FLAC 目录，按整秒偏移截取。校验值见[003](results/m3-zh-hour.json)和[054、055](results/m3-zh-multi.json)。
 
 ```bash

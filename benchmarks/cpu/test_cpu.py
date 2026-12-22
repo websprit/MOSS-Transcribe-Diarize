@@ -847,6 +847,41 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
         self.assertEqual((linked[1]["start"], linked[1]["end"]), (1.25, 2.0))
         self.assertEqual(linked[1]["local_speaker"], "S01")
 
+    def test_meeting_diagnostics(self):
+        from meeting_report import lexical_segments, report
+
+        clean, counts = lexical_segments([{"text": "a[inaudible 15:46.24]b"}])
+        self.assertEqual((clean[0]["text"], counts), ("a b", {"inaudible": 1}))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            grid = Path(tmp) / "reference.TextGrid"
+            grid.write_text(
+                'xmin = 0\nxmax = 1.5\nitem []:\n  item [1]:\n'
+                '  name = "reference"\n  intervals [1]:\n'
+                '    xmin = 0\n    xmax = 1.5\n'
+                '    text = "hello [noise] [inaudible 0:00:01.22] [world]"\n'
+            )
+            seg = dict(
+                start=0, end=2, speaker="one", local_speaker="private",
+                chunk=0, text="hello world",
+            )
+            doc = {
+                "audio_seconds": 3,
+                "segments": [seg, dict(seg, start=2, end=3, text="tail")],
+            }
+            row = report(doc, grid)
+            self.assertEqual(row["lexical"]["units"], 2)
+            self.assertEqual(row["lexical"]["edits"], 1)
+            self.assertEqual(row["lexical"]["ref_events"], {"noise": 1, "inaudible": 1})
+            self.assertEqual(row["full"]["units"], 8)
+            self.assertEqual(row["full"]["der"], 100)
+            self.assertEqual(row["annotated"]["der"], 0)
+            self.assertEqual(row["tail_segments"], 1)
+            self.assertEqual(row["crossing_segments"], 1)
+            self.assertEqual(seg["end"], 2)
+            self.assertNotIn("private", json.dumps(row))
+            self.assertNotIn("world", json.dumps(row))
+
     def test_timestamp_audit(self):
         seg = {"speaker": "S01", "start": 0.2, "end": 3, "text": "跨界"}
         warnings = []
