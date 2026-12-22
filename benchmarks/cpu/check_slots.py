@@ -12,13 +12,15 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from run import RESULT, SR, copy_windows
+from run import RESULT, SR, add_gqa_arg, copy_windows, gqa_evidence
 
 
-def check(work, sample, threads, amx):
+def check(work, sample, threads, amx, paired_gqa=False):
     step = 30 * SR
     environment = {k: v for k, v in os.environ.items() if not k.startswith("MTD_")}
     environment.update(MTD_CPU_REPACK="1", MTD_THREADS=str(threads), MTD_DEVICE="cpu")
+    if paired_gqa:
+        environment["MTD_PAIRED_GQA"] = "1"
     if amx:
         environment.update(
             MTD_AMX_ENCODER="int8", MTD_AMX_PREFILL="int8", MTD_AMX_ATTN="1"
@@ -60,6 +62,7 @@ def check(work, sample, threads, amx):
                 raise RuntimeError(
                     "Need two EOS results with the first slot shorter than its neighbor"
                 )
+            gqa_evidence(run.stderr, paired_gqa, sum(int(r[2]) for r in records))
             a, b = json.loads(run.stdout)
             first.append((records[0][2], a["segments"]))
             others.append(b["segments"])
@@ -86,8 +89,9 @@ def main():
     parser.add_argument(
         "--amx", action="store_true", help="Use INT8 stage kernels and BF16 attention"
     )
+    add_gqa_arg(parser)
     args = parser.parse_args()
-    check(args.work, args.sample, args.threads, args.amx)
+    check(args.work, args.sample, args.threads, args.amx, args.paired_gqa)
 
 
 if __name__ == "__main__":

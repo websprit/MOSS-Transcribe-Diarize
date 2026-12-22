@@ -67,7 +67,26 @@ def copy_audio(src, dest, begin, end):
     copy_windows(src, dest, [(begin, end)])
 
 
+def add_gqa_arg(parser):
+    parser.add_argument(
+        "--paired-gqa",
+        action="store_true",
+        help="Share each decoder K/V head between two queries. Requires --kv f16.",
+    )
+
+
+def gqa_evidence(log, requested, generated):
+    # Qwen3 in MOSS has 28 layers and eight KV heads. Each non-EOS token
+    # is fed back exactly once, including the one which next predicts EOS.
+    counts = re.findall(r"^PAIRED_GQA pairs=(\d+)$", log, re.MULTILINE)
+    expected = generated * 28 * 8
+    if counts != ([str(expected)] if requested else []):
+        raise RuntimeError("Unexpected paired GQA count. Verify the CLI and KV format.")
+    return expected if requested else 0
+
+
 def add_tile_args(parser):
+    add_gqa_arg(parser)
     parser.add_argument(
         "--amx-attn",
         action="store_true",
@@ -87,6 +106,8 @@ def add_tile_args(parser):
 
 
 def check_tile_args(parser, args):
+    if args.paired_gqa and args.kv != "f16":
+        parser.error("--paired-gqa requires --kv f16")
     targeted = args.amx_encoder or args.amx_prefill or args.amx_attn
     if args.amx_attn and args.head_attn:
         parser.error("Choose --amx-attn or --head-attn")
@@ -227,6 +248,9 @@ def parse_run(log, stdout, intervals, args):
         "amx_stages": tile_evidence(log, args),
         "amx_attention_heads": head_count if args.amx_attn else 0,
         "head_attn": heads,
+        "gqa_pairs": gqa_evidence(
+            log, args.paired_gqa, sum(ch["generated"] for ch in chunks)
+        ),
         "mean_active_slots": float(summary[1]) if summary else 0,
         "decode_s": float(summary[2]) / 1000 if summary else 0,
     }
@@ -247,6 +271,7 @@ def worker(lane, groups, total_frames, args, tmp):
         MTD_CPU_PROFILE="1",
         MTD_CPU_PROMPT_LIMIT=str(128 + 14 * args.chunk_sec),
         MTD_STATIC_KV=str(int(args.static_kv)),
+        MTD_PAIRED_GQA=str(int(args.paired_gqa)),
         MTD_PREFILL_CHUNK=str(args.prefill),
         MTD_WHISPER_BWIN=str(args.bwin),
         OMP_NUM_THREADS=str(args.threads),
@@ -402,6 +427,7 @@ def transcribe(args):
         "slots": args.slots,
         "kv": args.kv,
         "static_kv": args.static_kv,
+        "paired_gqa": args.paired_gqa,
         "max_new": args.max_new,
         "repack": args.repack,
         "amx": args.amx,

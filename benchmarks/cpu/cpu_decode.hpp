@@ -1,5 +1,6 @@
 #pragma once
 #include "cpu_weights.hpp"
+#include "cpu_gqa.hpp"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -107,7 +108,7 @@ class Graph {
   public:
     const int rows, span;
     Graph(Weights &w, Cache &cache, ggml_gallocr_t alloc, int rows, int span, bool prompt, int first = 0,
-          bool output = true)
+          bool output = true, gqa::Counter *pairs = nullptr)
         : stride(cache.capacity), begin(first), rows(rows), span(span) {
         const auto &c = w.cfg;
         const int d = c.text_head_dim, heads = c.text_heads, kv = c.text_kv_heads, hidden = c.text_hidden;
@@ -115,9 +116,10 @@ class Graph {
         input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden, rows);
         pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, rows);
         indices = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, rows);
-        mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, span, length, 1, batch);
+        mask = pairs ? nullptr : ggml_new_tensor_4d(ctx, GGML_TYPE_F16, span, length, 1, batch);
         for (auto *t : {input, pos, indices, mask})
-            ggml_set_input(t);
+            if (t)
+                ggml_set_input(t);
         auto norm = [&](Tensor *x, const std::string &name) {
             return ggml_mul(ctx, ggml_rms_norm(ctx, x, c.text_rms_eps), w.get(name));
         };
@@ -146,8 +148,13 @@ class Graph {
             auto *v = store(cache.tensor(i * 2 + 1), slice(heads + kv, kv));
             auto *q = rotate(slice(0, heads), heads, "attn_q_norm.weight");
             q = ggml_permute(ctx, ggml_reshape_4d(ctx, q, d, heads, length, batch), 0, 2, 1, 3);
-            auto *mix = ggml_flash_attn_ext(ctx, q, k, v, mask, 1.f / std::sqrt(float(d)), 0.f, 0.f);
-            ggml_flash_attn_ext_set_prec(mix, GGML_PREC_F32);
+            Tensor *mix;
+            if (pairs) {
+                mix = gqa::attention(ctx, q, k, v, pos, pairs);
+            } else {
+                mix = ggml_flash_attn_ext(ctx, q, k, v, mask, 1.f / std::sqrt(float(d)), 0.f, 0.f);
+                ggml_flash_attn_ext_set_prec(mix, GGML_PREC_F32);
+            }
             x = ggml_add(ctx, x, dense(ggml_reshape_2d(ctx, mix, heads * d, rows), "attn_o.weight"));
             auto *gate = dense(norm(x, p + "ffn_norm.weight"), "ffn_gate_up.weight");
             x = ggml_add(ctx, x, dense(ggml_swiglu(ctx, gate), "ffn_down.weight"));
@@ -168,13 +175,15 @@ class Graph {
     const int32_t *run(const int *offsets, bool prompt) {
         auto *positions = static_cast<int32_t *>(pos->data);
         auto *destinations = static_cast<int64_t *>(indices->data);
-        auto *mask_data = static_cast<ggml_fp16_t *>(mask->data);
+        auto *mask_data = mask ? static_cast<ggml_fp16_t *>(mask->data) : nullptr;
         auto blocked = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
         for (int i = 0; i < rows; i++) {
             int slot = prompt ? begin : i;
             int at = offsets[slot] + (prompt ? i : 0);
             positions[i] = at;
             destinations[i] = int64_t(slot) * stride + at;
+            if (!mask_data)
+                continue;
             auto *row = mask_data + size_t(i) * span;
             std::fill(row, row + at + 1, 0);
             std::fill(row + at + 1, row + span, blocked);
@@ -189,6 +198,8 @@ class Decoder {
     const mt::Config &c;
     const int slots, limit;
     int block = option("MTD_PREFILL_CHUNK", 512);
+    const bool paired = option("MTD_PAIRED_GQA");
+    gqa::Counter pairs{0};
     ggml_type type;
     std::vector<int> offsets;
     std::unique_ptr<Cache> cache;
@@ -219,6 +230,7 @@ class Decoder {
                     ggml_is_contiguous(vocab),
                 "unexpected Qwen3 dimensions");
         require(block > 0 && block <= 16384, "invalid prefill block size");
+        require(!paired || type == GGML_TYPE_F16, "paired GQA requires F16 KV");
         require(vocab->type == GGML_TYPE_F32 || (traits && traits->to_float), "cannot unpack vocabulary");
         if (option("MTD_STATIC_KV"))
             reserve(limit);
@@ -250,8 +262,13 @@ class Decoder {
         int active = int(tokens.size());
         require(active > 0 && active <= slots, "invalid batch");
         int span = reserve(*std::max_element(offsets.begin(), offsets.begin() + active) + 1);
+        // Position-bounded paired queries do not need to rebuild a mask
+        // or the graph each time the longest slot crosses a 64-token boundary.
+        if (paired)
+            span = cache->capacity;
         if (!step || step->rows != active || step->span != span)
-            step = std::make_unique<Graph>(w, *cache, decode_mem.get(), active, span, false);
+            step = std::make_unique<Graph>(w, *cache, decode_mem.get(), active, span, false, 0, true,
+                                           paired ? &pairs : nullptr);
         for (int j = 0; j < active; ++j) {
             require(tokens[j] >= 0 && tokens[j] < c.text_vocab, "unexpected token id");
             const auto *raw = static_cast<const uint8_t *>(vocab->data) + tokens[j] * vocab->nb[1];
@@ -266,6 +283,10 @@ class Decoder {
             ++offsets[j];
             tokens[j] = next[j];
         }
+    }
+    void report_gqa() const {
+        if (paired)
+            std::fprintf(stderr, "PAIRED_GQA pairs=%llu\n", static_cast<unsigned long long>(pairs.load()));
     }
 };
 } // namespace moss_cpu

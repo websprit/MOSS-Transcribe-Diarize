@@ -34,6 +34,8 @@ CC=clang CXX=clang++ bash "$BENCH/emulation/run.sh" \
 
 可选地在最后一条命令前设置 `MOSS_TEST_PROBE=1`。此时还要求 Docker 能运行 `linux/amd64` 的 `python:3.12-slim-bookworm`。脚本复制其中的 Python、标准库、lscpu 和必要的动态库，在模拟的 Linux 下先用 `python3.12 -S` 执行原样的 [probe_amx.py](../probe_amx.py)。来宾只有 1 个虚拟核，应同时看到 `candidate=true`、`guest_cpus=1` 和 `eight_vcpu_visible=false`，随后由单独的 C++ 进程重新申请权限并执行指令测试。
 
+还可以设置 `MOSS_GQA_CHECK="$WORK/bin/amx/moss-check-gqa"`，同时在模拟器内验证 AVX-512 的解码注意力。此时来宾会分别运行两个可执行文件，脚本检查 24 组用例、196,608 个数值和 `width=16`，以免误跑标量后端。可与 `MOSS_TEST_PROBE=1` 组合。
+
 若已有原生 Linux 包，直接将 `bin/amx/moss-check-amx` 传给最后一条命令即可。`BOCHS_REPO` 可设为含固定提交的本地 Git 仓库，`BOCHS_TOOLS` 可指定本地已构建的工具镜像。复用目录时会复用编好的 Bochs。更改补丁后使用新目录。Dockerfile 使用 Debian 12 当期云内核，记录的软件包校验值对应本次运行，之后的 APT 镜像可能提供更新的内核。
 
 `run-*/serial.log` 记录来宾内核和自检结果。`engine=hardware` 表示来宾执行了编译为硬件指令的分支。这里的 CPU 仍是软件模拟的 Sapphire Rapids。`vm.log` 中出现 `AMX first-use XFD #NM`，随后两组检查完成且来宾返回零才视为通过。Bochs 收到 ACPI 关机命令后可能以非零值退出，因此脚本检查来宾的完成标志和具体计数。不要将模拟器的 IPS、时钟或来宾运行时间用于性能推算。

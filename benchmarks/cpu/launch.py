@@ -103,14 +103,17 @@ def main(argv):
   kernel [threads] [repeats] --amx-prefill bf16
   check-int8
   check-amx [--full]
+  check-gqa [--full | --bench THREADS REPEATS]
   compare input.wav /work/test [--mode baseline --mode int8-bf16]
   score transcript.json reference.TextGrid
+  speaker-errors transcript.json reference.TextGrid
 
 Defaults: 2 workers x 4 threads x 4 slots, 60s windows, Q8/Q4 + CPU_REPACK,
 F16 KV and offline CAM++ (8 workers x 1 thread). Use --plain to disable packing or --amx to try AMX.
 Use --amx-encoder int8 --amx-prefill bf16 to target only the two large matrix stages.
 Use --int8-encoder to test W7A8 projections with the supplied mixed model.
 Use --head-attn to test attention with one packed buffer per active head.
+Use --paired-gqa to share F16 K/V reads between decoder query pairs.
 MOSS_ISA=auto|avx2|avx512|amx chooses the executable. No external requests.""")
         return
     action, *args = argv
@@ -120,12 +123,14 @@ MOSS_ISA=auto|avx2|avx512|amx chooses the executable. No external requests.""")
         "compare",
         "kernel",
         "score",
+        "speaker-errors",
         "check-int8",
         "check-amx",
+        "check-gqa",
     ):
-        raise SystemExit(
-            "Expected run, sweep, compare, kernel, check-int8, check-amx or score. Use --help."
-        )
+        raise SystemExit("Unknown command. Use --help.")
+    if action == "speaker-errors":
+        return execute_script("speaker_errors", args)
     if action == "score":
         return execute_script(action, args)
     if sys.platform != "linux" or platform.machine() not in ("amd64", "x86_64"):
@@ -172,6 +177,11 @@ MOSS_ISA=auto|avx2|avx512|amx chooses the executable. No external requests.""")
 
         sys.argv = [sys.argv[0], *args]
         return compare(bundle=HERE)
+    if action == "check-gqa":
+        if plain:
+            raise SystemExit("Expected check-gqa [--full | --bench THREADS REPEATS]")
+        program = str(base / "moss-check-gqa")
+        os.execv(program, [program, *args])
     if action == "check-amx":
         if args not in ([], ["--full"]) or plain:
             raise SystemExit("Expected check-amx [--full]")

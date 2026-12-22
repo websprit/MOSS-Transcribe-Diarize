@@ -5,8 +5,8 @@ set -euo pipefail
 umask 077
 compare=no
 if [[ ${1:-} == --compare ]]; then compare=yes; shift; fi
-if [[ ${1:-} != --check-amx && $# -lt 2 ]]; then
-  echo "Usage: $0 --check-amx | [--compare] meeting.wav new-output-directory [options]" >&2
+if [[ ${1:-} != --check-amx && ${1:-} != --check-gqa && $# -lt 2 ]]; then
+  echo "Usage: $0 --check-amx | --check-gqa | [--compare] meeting.wav new-output-directory [options]" >&2
   exit 2
 fi
 base=$(cd "$(dirname "$0")" && pwd)
@@ -45,10 +45,10 @@ if ! image=$(find_loaded_image); then
     exit 1
   fi
 fi
-if [[ ${1:-} == --check-amx ]]; then
+if [[ ${1:-} == --check-amx || ${1:-} == --check-gqa ]]; then
   exec docker run --rm --pull never --platform linux/amd64 --network none \
     --env MOSS_ISA --env MOSS_TRANSLATED_TEST --read-only --cap-drop ALL \
-    --security-opt no-new-privileges "$image" check-amx --full
+    --security-opt no-new-privileges "$image" "${1#--}" --full
 fi
 input=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 if [ ! -f "$input" ]; then echo "Missing PCM16 WAV: $input" >&2; exit 2; fi

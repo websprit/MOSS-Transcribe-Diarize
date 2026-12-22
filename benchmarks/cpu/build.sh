@@ -39,7 +39,7 @@ fetch_archive "$ggrepo" "$ggml" "$work/source/third_party/ggml" \
   cp "$here/kernel.cpp" cpu_kernel.cpp
   cp "$here"/{encoder_*,amx_*,cpu_*}.hpp src/
   cp "$here/cpu_main.cpp" src/cli.cpp
-  cp "$here"/test_{int8,amx}.cpp .
+  cp "$here"/test_{int8,amx,gqa}.cpp .
   # Respect -DGGML_NATIVE=OFF when building a portable deployment binary.
   sed 's/^set(GGML_NATIVE ON CACHE BOOL "" FORCE)/option(GGML_NATIVE "CPU-specific compiler flags" ON)/' \
     CMakeLists.txt > CMakeLists.new
@@ -56,5 +56,5 @@ cmake -S "$work/source" -B "$work/build" -DCMAKE_BUILD_TYPE=Release \
   -DBUILD_SHARED_LIBS=OFF -DGGML_CPU_REPACK=ON -DGGML_OPENMP=OFF \
   -DGGML_METAL=OFF -DGGML_BLAS=OFF -DGGML_CUDA=OFF
 cmake --build "$work/build" --parallel "${BUILD_JOBS:-4}" \
-  --target moss-transcribe-cli moss-kernel-bench moss-check-amx moss-check-int8
+  --target moss-transcribe-cli moss-kernel-bench moss-check-amx moss-check-int8 moss-check-gqa
 printf 'Built CPU binaries in %s/build\n' "$work"

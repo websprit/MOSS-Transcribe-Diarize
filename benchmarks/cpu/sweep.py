@@ -116,6 +116,8 @@ def commands(args, groups):
             argv.append("--head-attn")
         if args.static_kv:
             argv.append("--static-kv")
+        if args.paired_gqa:
+            argv.append("--paired-gqa")
         if args.cam:
             argv += ["--cam", str(args.cam), "--link", "offline"]
             argv += [
@@ -325,6 +327,7 @@ def main():
                 "amx_encoder": args.amx_encoder,
                 "amx_prefill": args.amx_prefill,
                 "amx_attn": args.amx_attn,
+                "paired_gqa": args.paired_gqa,
                 "simulate_amx": args.simulate_amx,
                 "median_s": elapsed,
                 "min_s": min(r["outer_wall_s"] for r in rows),

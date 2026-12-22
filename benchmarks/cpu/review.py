@@ -46,6 +46,14 @@ def audit(meeting, measurement):
         or sum(w["generated"] for w in windows) != measurement["generated"]
     ):
         raise ValueError("Output does not match measurement")
+    paired = bool(measurement.get("paired_gqa"))
+    if (
+        paired != bool(meeting.get("profile", {}).get("paired_gqa"))
+        or (paired and measurement.get("kv") != "f16")
+        or sum(r.get("gqa_pairs", 0) for r in meeting.get("runs", []))
+        != (measurement["generated"] * 28 * 8 if paired else 0)
+    ):
+        raise ValueError("Inconsistent paired GQA execution")
     # A single large error at a cut is more concerning than a few frame
     # rounding errors. Use original times here, before the merge clipped them.
     overshoot = None
@@ -157,6 +165,7 @@ def review(folder, number):
             "chunk_seconds",
             "kv",
             "static_kv",
+            "paired_gqa",
             "int8_encoder",
             "head_attn",
             "amx",

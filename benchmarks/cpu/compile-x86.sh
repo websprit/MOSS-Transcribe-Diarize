@@ -21,9 +21,9 @@ for variant in avx2 avx512 amx; do
     -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_SSE42=ON -DGGML_AVX=ON \
     -DGGML_AVX512="$wide" -DGGML_AVX512_VNNI="$wide" -DGGML_AVX512_BF16="$wide" \
     -DGGML_AMX_TILE="$tile" -DGGML_AMX_INT8="$tile" -DGGML_AMX_BF16="$tile"
-  cmake --build "$build" --target moss-transcribe-cli moss-kernel-bench moss-check-int8 moss-check-amx --parallel "${BUILD_JOBS:-4}"
+  cmake --build "$build" --target moss-transcribe-cli moss-kernel-bench moss-check-int8 moss-check-amx moss-check-gqa --parallel "${BUILD_JOBS:-4}"
   mkdir -p "$dest/$variant"
-  for file in moss-transcribe moss-kernel-bench moss-check-int8 moss-check-amx; do
+  for file in moss-transcribe moss-kernel-bench moss-check-int8 moss-check-amx moss-check-gqa; do
     x86_64-linux-gnu-strip "$build/$file" -o "$dest/$variant/$file"
   done
   rm -rf "$build"

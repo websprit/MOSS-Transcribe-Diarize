@@ -72,6 +72,22 @@ python "$BENCH/weights.py" --source "$WORK/source" \
 
 沿用原转换器的张量白名单和维度约束。其余小张量保留 F32。历史 Q4_K 对照使用另一个预转换文件。分块量化含缩放因子，4 位文件实际大于参数数乘 0.5 字节。
 
+### 对照逐 token 解码速度
+
+`--paired-gqa` 只改变解码注意力。每两个查询头共用一次 K/V 读取，使用 F16 缓存和 FP32 累加。可与 AMX 编码器、预填充及 Whisper 注意力组合。它应用于命令中所有模式，包含 `baseline`。下面先固定同一个编码与预填充实现，再单独开关这个选项。纯 CPU 构建将 `int8-bf16` 改为 `baseline`。
+
+```bash
+"$WORK/build/moss-check-gqa" --full
+"$WORK/build/moss-check-gqa" --bench 4 9 > "$WORK/gqa-kernel.csv"
+python "$BENCH/benchmark.py" "$WORK" "$WORK/sample/meeting.wav" "$WORK/decode-ggml" \
+  --mode int8-bf16 --config 2x4x4
+python "$BENCH/benchmark.py" "$WORK" "$WORK/sample/meeting.wav" "$WORK/decode-paired" \
+  --mode int8-bf16 --config 2x4x4 --paired-gqa
+python "$BENCH/check_slots.py" "$WORK" "$WORK/sample/meeting.wav" --paired-gqa
+```
+
+`--bench 4 9` 使用 4 个线程，五组交替排序的测试每组各重复 9 次，报告组内平均耗时的中位数，单位为微秒。它只测一层的单步注意力。整场选型应比较两份 `comparison.csv`，同时检查 `median_decode_s`、输出长度、错误率和总用时。`runs[].gqa_pairs` 必须等于该进程生成的非 EOS token 数乘 224。`--kv q8` 与此选项不兼容。
+
 ## 2. 处理一条录音
 
 输入限定 16 kHz 单声道、16 位有符号 PCM WAV。其他格式先转为规范 WAV，例如 `ffmpeg -i input.m4a -ac 1 -ar 16000 -c:a pcm_s16le meeting.wav`。下面示例适合开始测试，线程和槽位还需根据机器调整。

@@ -54,6 +54,18 @@ cat hour-amx/compare/comparison.csv
 
 需要针对一个配置单独计时或更改预填充大小、KV 格式时，可直接使用 `bash verify-8vcpu.sh meeting.wav trial --amx-encoder int8 --amx-prefill bf16 --amx-attn --prefill 1024`。日志缺少任何指定阶段或出现仿真回退都会使运行失败。来宾 CPU 需要暴露 AMX-TILE、AMX-INT8、AMX-BF16、AVX-512 VNNI 和 BF16，并允许 Linux [动态启用 XTILEDATA](https://docs.kernel.org/arch/x86/xstate.html)。具体以自检结果为准。
 
+### 单独比较解码注意力
+
+使用相同的 F16 KV、样本、窗口、进程数、线程数和槽位。先在装好的镜像上执行自检。下面最后一条命令启用 `--paired-gqa`，两个查询头共享 K/V 读取。它只改变逐 token 解码。AMX 机器也可在这两条转写命令末尾都加上同一组 `--amx-encoder int8 --amx-prefill bf16 --amx-attn`。
+
+```bash
+bash verify-8vcpu.sh --check-gqa
+bash verify-8vcpu.sh moss-cpu-sample/meeting.wav decode-ggml
+bash verify-8vcpu.sh moss-cpu-sample/meeting.wav decode-paired --paired-gqa
+```
+
+比较两个输出目录内的 `bench/stages.csv` 和 `bench/summary.csv`。`--compare` 中添加 `--paired-gqa` 会对所有模式生效。它无法与 `--kv q8` 同时使用。具体收益受到缓存、内存通道和有效批大小影响。即使内核用时下降，如果选字不同导致总用时增加或质量变差，也应重新权衡。
+
 ### 在同一台实例上测试编码优化
 
 ```bash

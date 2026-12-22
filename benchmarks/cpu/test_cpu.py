@@ -288,6 +288,7 @@ esac
                 "--bwin",
                 "2",
                 "--static-kv",
+                "--paired-gqa",
             ]
             with (
                 patch.object(sys, "argv", argv),
@@ -295,12 +296,18 @@ esac
                 patch("benchmark.review", return_value=[]),
             ):
                 launch.return_value = SimpleNamespace(
-                    stdout="AMX_OK engine=simulation ", returncode=0
+                    stdout="GQA_OK cases=24 values=196608 \nAMX_OK engine=simulation ",
+                    returncode=0,
                 )
                 main()
-            _, control, attention, both = [c.args[0] for c in launch.call_args_list]
+            gqa, amx, control, attention, both = [
+                c.args[0] for c in launch.call_args_list
+            ]
+            self.assertEqual(Path(gqa[0]).name, "moss-check-gqa")
+            self.assertEqual(Path(amx[0]).name, "moss-check-amx")
             for command in (control, attention, both):
                 self.assertIn("--static-kv", command)
+                self.assertIn("--paired-gqa", command)
                 self.assertEqual(command[command.index("--bwin") + 1], "2")
             self.assertNotIn("--simulate-amx", control)
             self.assertNotIn("--amx-attn", control)
@@ -400,6 +407,17 @@ esac
         self.assertEqual(stats["longest_exact_repeat"], 3)
         self.assertEqual(stats["largest_gap_s"], 3)
         self.assertIsNone(stats["timestamp_overshoot_s"])
+        paired = dict(doc, profile={"paired_gqa": True}, runs=[{"gqa_pairs": 224 * 5}])
+        paired_row = dict(row, paired_gqa=True, kv="f16")
+        self.assertEqual(audit(paired, paired_row), stats)
+        for output, measurement in (
+            (paired, row),
+            (doc, paired_row),
+            (paired, dict(paired_row, kv="q8")),
+            (dict(paired, runs=[{"gqa_pairs": 224 * 4}]), paired_row),
+        ):
+            with self.assertRaisesRegex(ValueError, "paired GQA"):
+                audit(output, measurement)
         warning = {
             "chunk": 1,
             "original_start": 1.98,
@@ -683,6 +701,7 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
             simulate_amx=False,
             amx_attn=False,
             head_attn=False,
+            paired_gqa=False,
             chunk_sec=60,
             threads=4,
         )
@@ -701,6 +720,17 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
         self.assertAlmostEqual(stats["duration"], 62.125)
         self.assertEqual([c["generated"] for c in parsed], [23, 0])
         self.assertAlmostEqual(stats["decode_s"], 0.1234)
+        self.assertEqual(stats["gqa_pairs"], 0)
+        pairs = 23 * 28 * 8
+        evidence = f"PAIRED_GQA pairs={pairs}\n"
+        with self.assertRaisesRegex(RuntimeError, "paired GQA"):
+            parse(log + evidence)
+        args.paired_gqa = True
+        self.assertEqual(parse(log + evidence)[1]["gqa_pairs"], pairs)
+        for extra in ("", evidence * 2, f"PAIRED_GQA pairs={pairs - 1}\n"):
+            with self.assertRaisesRegex(RuntimeError, "paired GQA"):
+                parse(log + extra)
+        args.paired_gqa = False
         for src, dst in (
             ("threads: 4", "threads: 8"),
             ("backend: CPU", "backend: CUDA"),

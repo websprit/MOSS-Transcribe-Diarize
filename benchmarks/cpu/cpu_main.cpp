@@ -167,6 +167,7 @@ int transcribe(int argc, char **argv) {
         rows += live.size();
         ++steps;
     }
+    decoder.report_gqa();
     std::fprintf(stderr, "PROFILE_BATCH_SUMMARY decode_steps=%zu avg_active=%.4f decode_time=%.3fms\n", steps,
                  steps ? double(rows) / steps : 0., decode_ms);
     std::fprintf(stderr, "PROFILE_MEETING [slots=%d kv=%s] chunks=%zu\n", a.slots,

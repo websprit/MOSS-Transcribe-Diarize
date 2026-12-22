@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from review import review
+from run import add_gqa_arg
 from sweep import parse_config
 
 HERE = Path(__file__).resolve().parent
@@ -79,6 +80,16 @@ def run(args, binary, model, backend):
         raise ValueError("Use a compatible setup.sh build or an AMX bundle")
     if backend == "amx" and os.environ.get("MOSS_TRANSLATED_TEST") == "1":
         raise ValueError("AMX measurements require a native Linux host")
+    if args.paired_gqa:
+        test = subprocess.run(
+            [str(binary / "moss-check-gqa"), "--full"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        print(test.stdout, end="", flush=True)
+        if test.returncode or "GQA_OK cases=24 values=196608 " not in test.stdout:
+            raise RuntimeError("Paired GQA verification failed. " + test.stderr[-500:])
     if any(m != "baseline" for m in modes):
         test = subprocess.run(
             [str(binary / "moss-check-amx"), "--full"],
@@ -130,6 +141,8 @@ def run(args, binary, model, backend):
         command.append("--head-attn")
     if args.static_kv:
         command.append("--static-kv")
+    if args.paired_gqa:
+        command.append("--paired-gqa")
     for workers, threads, slots in configs:
         command.extend(["--config", f"{workers}x{threads}x{slots}"])
     args.out.mkdir(parents=True, exist_ok=False)
@@ -208,6 +221,7 @@ def main(bundle=None):
     )
     parser.add_argument("--kv", choices=("f16", "q8"), default="f16")
     parser.add_argument("--static-kv", action="store_true")
+    add_gqa_arg(parser)
     parser.add_argument(
         "--schedule", choices=("contiguous", "interleave"), default="contiguous"
     )
@@ -221,6 +235,8 @@ def main(bundle=None):
     )
     parser.add_argument("--no-pin", action="store_true")
     args = parser.parse_args()
+    if args.paired_gqa and args.kv != "f16":
+        parser.error("--paired-gqa requires --kv f16")
     if bundle is None:
         work = args.work.resolve()
         run(args, work / "build", work / "models", (work / "mode").read_text().strip())

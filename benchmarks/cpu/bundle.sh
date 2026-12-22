@@ -8,7 +8,7 @@ fi
 here=$(cd "$(dirname "$0")" && pwd)
 dest=$5
 for isa in avx2 avx512 amx; do
-  for program in moss-transcribe moss-kernel-bench moss-check-int8 moss-check-amx; do
+  for program in moss-transcribe moss-kernel-bench moss-check-int8 moss-check-amx moss-check-gqa; do
     test -x "$2/$isa/$program" || { echo "Missing $isa/$program" >&2; exit 1; }
   done
 done
@@ -18,12 +18,12 @@ cp -L "$3" "$dest/models/mixed.gguf"
 cp -L "$4" "$dest/models/campplus.onnx"
 for isa in avx2 avx512 amx; do
   mkdir "$dest/bin/$isa"
-  cp "$2/$isa"/{moss-transcribe,moss-kernel-bench,moss-check-int8,moss-check-amx} "$dest/bin/$isa/"
+  cp "$2/$isa"/{moss-transcribe,moss-kernel-bench,moss-check-int8,moss-check-amx,moss-check-gqa} "$dest/bin/$isa/"
 done
 cp "$1/LICENSE" "$dest/licenses/moss-transcribe.cpp.txt"
 cp "$1/third_party/ggml/LICENSE" "$dest/licenses/ggml.txt"
 cp "$here/../../LICENSE" "$dest/licenses/MOSS-Transcribe-Diarize.txt"
-cp "$here"/{run,sweep,launch,speaker,host,score,benchmark,review}.py "$dest/"
+cp "$here"/{run,sweep,launch,speaker,speaker_errors,host,score,benchmark,review}.py "$dest/"
 cp "$here"/{Dockerfile,requirements-linux.txt} "$dest/"
 cp "$here/linux.md" "$dest/README.md"
 python3 - "$dest" <<'PY'

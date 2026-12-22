@@ -7,6 +7,11 @@ if [[ $# != 2 || ! -x "$1" ]]; then
 fi
 here=$(cd "$(dirname "$0")" && pwd)
 binary=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+gqa=
+if [[ -n ${MOSS_GQA_CHECK:-} ]]; then
+  test -x "$MOSS_GQA_CHECK"
+  gqa=$(cd "$(dirname "$MOSS_GQA_CHECK")" && pwd)/$(basename "$MOSS_GQA_CHECK")
+fi
 mkdir -p "$2"
 work=$(cd "$2" && pwd)
 cd "$work"
@@ -43,6 +48,7 @@ echo "Logs in $dest"
 cp "$here/init" "$dest/init"
 mkdir "$dest/test"
 cp "$binary" "$dest/test/check-amx"
+if [[ -n "$gqa" ]]; then cp "$gqa" "$dest/test/check-gqa"; fi
 if [[ ${MOSS_TEST_PROBE:-0} == 1 ]]; then
   # Run the unmodified dependency-free guest preflight before the C++ test.
   mkdir -p "$dest/probe/check"
@@ -108,6 +114,9 @@ grep -q 'END MOSS AMX rc=0' serial.log
 grep -q 'AMX first-use XFD #NM' vm.log
 grep -q 'AMX_OK engine=hardware cases=135 values=204480' serial.log
 grep -q 'AMX_ATTN_OK engine=hardware cases=6 values=25856' serial.log
+if [[ -n "$gqa" ]]; then
+  grep -q 'GQA_OK cases=24 values=196608 .*width=16' serial.log
+fi
 if [[ ${MOSS_TEST_PROBE:-0} == 1 ]]; then
   grep -q '"candidate": true' serial.log
   grep -q '"guest_cpus": 1,' serial.log
