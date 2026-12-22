@@ -38,6 +38,8 @@ class CpuTests(unittest.TestCase):
         self.assertTrue(requires_amx("compare", []))
         self.assertTrue(requires_amx("run", ["--amx-attn"]))
         self.assertEqual(flags("baseline", True), [])
+        self.assertEqual(flags("attn-only", False), ["--amx-attn"])
+        self.assertEqual(flags("attn-only", True), ["--amx-attn", "--simulate-amx"])
         self.assertEqual(
             flags("off-bf16", True), ["--amx-prefill", "bf16", "--simulate-amx"]
         )
@@ -50,6 +52,52 @@ class CpuTests(unittest.TestCase):
             kernel_args(["2", "--amx-prefill", "int8g"]), ["2", "5", "int8g"]
         )
         self.assertEqual(kernel_args(["--vocab"]), ["1", "5", "vocab"])
+
+    def test_attention_isolation(self):
+        from benchmark import main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "mode").write_text("simulate")
+            wav = root / "meeting.wav"
+            wav.touch()
+            argv = [
+                "benchmark.py",
+                str(root),
+                str(wav),
+                str(root / "out"),
+                "--mode",
+                "baseline",
+                "--mode",
+                "attn-only",
+                "--mode",
+                "int8-bf16",
+                "--amx-attn",
+                "--bwin",
+                "2",
+                "--static-kv",
+            ]
+            with (
+                patch.object(sys, "argv", argv),
+                patch("benchmark.subprocess.run") as launch,
+                patch("benchmark.review", return_value=[]),
+            ):
+                launch.return_value = SimpleNamespace(
+                    stdout="AMX_OK engine=simulation ", returncode=0
+                )
+                main()
+            _, control, attention, both = [c.args[0] for c in launch.call_args_list]
+            for command in (control, attention, both):
+                self.assertIn("--static-kv", command)
+                self.assertEqual(command[command.index("--bwin") + 1], "2")
+            self.assertNotIn("--simulate-amx", control)
+            self.assertNotIn("--amx-attn", control)
+            for command in (attention, both):
+                self.assertEqual(command.count("--amx-attn"), 1)
+                self.assertIn("--simulate-amx", command)
+            for flag in ("--amx-encoder", "--amx-prefill"):
+                self.assertNotIn(flag, attention)
+                self.assertIn(flag, both)
 
     def test_hour_trial_screening(self):
         report = {

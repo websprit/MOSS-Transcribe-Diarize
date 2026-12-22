@@ -46,7 +46,7 @@ bash verify-8vcpu.sh --compare meeting.wav hour-amx \
 cat hour-amx/compare/comparison.csv
 ```
 
-`--compare` 默认跑 `baseline`、`int8-off`、`int8-int8`、`int8-bf16`、`bf16-bf16`。第一项为重排后的 Q8/Q4 对照，其他名称的前后部分依次表示编码器和预填充，用 `off` 关闭某一阶段的专用内核。`int8g` 每 256 个输入通道独立缩放。自回归解码保留压缩权重。`--amx-attn` 只作用于对照组以外的配置，单独测注意力可运行 `bash verify-8vcpu.sh moss-cpu-sample/meeting.wav only-attn --amx-attn`。原始输出中 `runs[].amx_stages` 和 `amx_attention_heads` 提供执行计数。
+`--compare` 默认跑 `baseline`、`int8-off`、`int8-int8`、`int8-bf16`、`bf16-bf16`。第一项为重排后的 Q8/Q4 对照，其他名称的前后部分依次表示编码器和预填充，用 `off` 关闭某一阶段的专用内核。`int8g` 每 256 个输入通道独立缩放。自回归解码保留压缩权重。`--amx-attn` 只作用于对照组以外的配置。要单独隔离注意力收益，使用 `bash verify-8vcpu.sh --compare moss-cpu-sample/meeting.wav only-attn --mode baseline --mode attn-only`。原始输出中 `runs[].amx_stages` 和 `amx_attention_heads` 提供执行计数。
 
 `hour_within_900s` 仅在 Linux x86 可见且允许 8 个逻辑 CPU、无已知更低配额、录音恰好 3,600 秒、启用跨窗声纹、没有丢段或未匹配片段时给出判断。它使用最慢一轮的时间。空值表示条件不齐，不能用它判定达标。仍需核对云实例规格、32 GB 内存、语音内容和说话人质量。比较结果仅含数值及运行模式，详细 JSON 包含会议原文。
 

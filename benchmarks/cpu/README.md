@@ -37,6 +37,8 @@ python "$BENCH/benchmark.py" "$WORK" meeting.wav "$WORK/hour" \
 cat "$WORK/hour/comparison.csv"
 ```
 
+单独验证注意力时用 `--mode baseline --mode attn-only`。两组投影都沿用 ggml，只有第二组使用 AMX BF16 注意力。再在同一组参数中加入 `--mode int8-int8 --amx-attn`，可以把整体变化分解到注意力和两个阶段的矩阵计算。`--bwin 2` 合并相邻两个 30 秒编码窗，`--static-kv` 一次性分配 KV 容量。每次改变一个选项以便归因。
+
 优先看 `max_s`、`max_cer`、`max_cpcer`、`max_der` 和窗口异常数。10 分钟输入的等比例预算是 150 秒。只有满足输入、声纹和 8 个逻辑 CPU 等检查条件的整场数据才填写 `hour_within_900s`，另需核对供应商规格、实际内存、CPU 限额和输出质量。可用同名 `.TextGrid` 或 `--textgrid` 提供参考标注。未提供标注时错误率列为空。汇总只含数值和配置，子目录中的详细 JSON 含语音内容，请妥善保存。
 
 ### 可复现的依赖和权重

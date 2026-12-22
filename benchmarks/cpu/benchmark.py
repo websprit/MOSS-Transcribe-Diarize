@@ -13,7 +13,7 @@ from sweep import parse_config
 
 HERE = Path(__file__).resolve().parent
 FORMATS = ("off", "int8", "int8g", "bf16")
-MODES = ["baseline"] + [
+MODES = ["baseline", "attn-only"] + [
     "-".join(pair)
     for pair in itertools.product(FORMATS, repeat=2)
     if pair != ("off", "off")
@@ -23,6 +23,8 @@ MODES = ["baseline"] + [
 def flags(mode, simulate):
     if mode == "baseline":
         return []
+    if mode == "attn-only":
+        return ["--amx-attn"] + (["--simulate-amx"] if simulate else [])
     encoder, prefill = mode.split("-")
     opts = []
     if encoder != "off":
@@ -64,6 +66,12 @@ def run(args, binary, model, backend):
     if any(workers * threads > 8 for workers, threads, _ in configs):
         raise ValueError(
             "This comparison is limited to 8 vCPUs. Use sweep.py for larger machines."
+        )
+    if args.head_attn and "attn-only" in modes:
+        raise ValueError("--head-attn cannot be combined with --mode attn-only")
+    if args.amx_attn and modes == ["baseline"]:
+        raise ValueError(
+            "Use --mode attn-only to run AMX attention without projections"
         )
     if backend not in {"cpu", "simulate", "amx"} or (
         backend == "cpu" and modes != ["baseline"]
@@ -107,6 +115,8 @@ def run(args, binary, model, backend):
         str(args.chunk_sec),
         "--prefill",
         str(args.prefill),
+        "--bwin",
+        str(args.bwin),
         "--kv",
         args.kv,
         "--schedule",
@@ -118,6 +128,8 @@ def run(args, binary, model, backend):
         command.extend(["--pin", "--smt"])
     if args.head_attn:
         command.append("--head-attn")
+    if args.static_kv:
+        command.append("--static-kv")
     for workers, threads, slots in configs:
         command.extend(["--config", f"{workers}x{threads}x{slots}"])
     args.out.mkdir(parents=True, exist_ok=False)
@@ -127,7 +139,7 @@ def run(args, binary, model, backend):
             out = args.out / mode
             print("Measuring", mode, flush=True)
             options = flags(mode, backend == "simulate")
-            if args.amx_attn and mode != "baseline":
+            if args.amx_attn and mode not in ("baseline", "attn-only"):
                 options.append("--amx-attn")
             subprocess.run([*command, "--out", str(out), *options], check=True)
             for report in review(out, index):
@@ -176,7 +188,7 @@ def main(bundle=None):
         "--mode",
         action="append",
         choices=MODES,
-        help="Repeat to compare encoder-prefill pairs",
+        help="Repeat to compare encoder-prefill pairs, baseline or attn-only",
     )
     parser.add_argument(
         "--config",
@@ -187,7 +199,15 @@ def main(bundle=None):
     parser.add_argument("--textgrid", type=Path)
     parser.add_argument("--chunk-sec", type=int, choices=(30, 60, 90, 120), default=60)
     parser.add_argument("--prefill", type=int, default=512)
+    parser.add_argument(
+        "--bwin",
+        type=int,
+        choices=(1, 2),
+        default=1,
+        help="30-second encoder windows per batch",
+    )
     parser.add_argument("--kv", choices=("f16", "q8"), default="f16")
+    parser.add_argument("--static-kv", action="store_true")
     parser.add_argument(
         "--schedule", choices=("contiguous", "interleave"), default="contiguous"
     )
