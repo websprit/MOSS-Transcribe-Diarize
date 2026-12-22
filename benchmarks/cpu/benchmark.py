@@ -230,6 +230,11 @@ def main(bundle=None):
         "out", type=Path, help="New directory for local transcripts and comparison.csv"
     )
     parser.add_argument(
+        "--preset",
+        choices=("xeon-8-fast", "xeon-8-f16"),
+        help="8-vCPU AMX runner with INT8 or F16 decode history. Defaults to 120 s windows.",
+    )
+    parser.add_argument(
         "--mode",
         action="append",
         choices=MODES,
@@ -242,9 +247,9 @@ def main(bundle=None):
         help="WORKERSxTHREADSxSLOTS. Default 2x4x4.",
     )
     parser.add_argument("--textgrid", type=Path)
-    parser.add_argument("--chunk-sec", type=int, choices=(30, 60, 90, 120), default=60)
+    parser.add_argument("--chunk-sec", type=int, choices=(30, 60, 90, 120))
     parser.add_argument("--group-chunks", type=positive, default=30)
-    parser.add_argument("--prefill", type=int, default=512)
+    parser.add_argument("--prefill", type=positive)
     parser.add_argument(
         "--bwin",
         type=int,
@@ -256,9 +261,7 @@ def main(bundle=None):
     parser.add_argument("--static-kv", action="store_true")
     add_decode_args(parser)
     add_attention_args(parser)
-    parser.add_argument(
-        "--schedule", choices=SCHEDULES, default="contiguous"
-    )
+    parser.add_argument("--schedule", choices=SCHEDULES)
     parser.add_argument("--repeats", type=int, default=1)
     attention = parser.add_mutually_exclusive_group()
     attention.add_argument("--head-attn", action="store_true")
@@ -269,6 +272,26 @@ def main(bundle=None):
     )
     parser.add_argument("--no-pin", action="store_true")
     args = parser.parse_args()
+    if args.preset:
+        if args.mode or args.config or args.head_attn or args.kv != "f16":
+            parser.error(
+                "Use explicit flags without --preset for a custom mode, layout or KV format"
+            )
+        fast = args.preset == "xeon-8-fast"
+        if not fast and args.vnni_gqa:
+            parser.error("The xeon-8-f16 preset requires an F16 decode cache")
+        args.mode = ["int8-bf16" if fast else "int8-int8"]
+        args.config = [(2, 4, 16 if fast else 8)]
+        args.amx_attn = args.amx_prefill_attn = args.simd_gelu = True
+        args.paired_gqa = args.vnni_decode = True
+        args.vnni_gqa = fast
+        args.chunk_sec = args.chunk_sec or 120
+        args.prefill = args.prefill or (1024 if fast else 512)
+        args.schedule = args.schedule or "activity"
+    else:
+        args.chunk_sec = args.chunk_sec or 60
+        args.prefill = args.prefill or 512
+        args.schedule = args.schedule or "contiguous"
     if args.vnni_gqa and not args.paired_gqa:
         parser.error("--vnni-gqa requires --paired-gqa")
     if args.paired_gqa and args.kv != "f16":

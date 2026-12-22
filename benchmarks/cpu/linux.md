@@ -11,6 +11,19 @@ tar -xzf moss-cpu-8vcpu-kit.tar.gz
 cd moss-cpu-8vcpu-kit
 sha256sum -c SHA256SUMS
 
+# 支持 AMX 的 Xeon，使用自己的单声道 PCM16、16 kHz 录音
+bash verify-8vcpu.sh --check-amx
+bash verify-8vcpu.sh --compare /path/to/meeting.wav hour-fast --preset xeon-8-fast
+cat hour-fast/compare/comparison.csv
+```
+
+转写结果在 `hour-fast/compare/int8-bf16/2x4x16-0.json`。默认跑一次。验收时可追加 `--repeats 3`，对照 F16 解码缓存可换用 `--preset xeon-8-f16` 和新输出目录。两组使用相同的混合量化模型，预填充精度、块大小和每进程槽数有差异。下文给出对应的完整参数。
+
+### 可选样本与常规 CPU 路径
+
+以下示例使用另行准备的 `moss-cpu-sample` 目录。没有样本时将文件名换成自己的 WAV。
+
+```bash
 # 一次 10 分钟标注录音初筛。首次按需载入本地镜像。
 bash verify-8vcpu.sh moss-cpu-sample/meeting.wav screen
 cat screen/bench/summary.csv
@@ -58,7 +71,7 @@ cat hour-amx/compare/comparison.csv
 # F16 解码缓存，保留每个窗口的精度对照
 bash verify-8vcpu.sh --compare meeting.wav hour-f16 \
   --mode int8-int8 --amx-attn --amx-prefill-attn --simd-gelu \
-  --paired-gqa --vnni-decode --config 2x4x8 --schedule interleave \
+  --paired-gqa --vnni-decode --config 2x4x8 --schedule activity \
   --chunk-sec 120 --group-chunks 30
 
 # BF16 预填充投影和 INT8 解码缓存，双进程各 16 槽

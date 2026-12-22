@@ -248,6 +248,46 @@ esac
             ids.write_text("moss-cpu:8vcpu\n")
             self.assertNotEqual(check(config).returncode, 0)
 
+    def test_xeon_presets_match_explicit_commands(self):
+        import benchmark
+
+        def parse(*args):
+            argv = ["benchmark.py", "input.wav", "output", *args]
+            with patch.object(sys, "argv", argv), patch.object(benchmark, "run") as run:
+                benchmark.main(bundle=Path("."))
+                options = vars(run.call_args.args[0])
+                options.pop("preset")
+                return options
+
+        common = (
+            "--chunk-sec 120 --schedule activity --amx-attn --amx-prefill-attn "
+            "--paired-gqa --vnni-decode --simd-gelu"
+        )
+        for name, flags in (
+            ("xeon-8-fast", "--mode int8-bf16 --config 2x4x16 --vnni-gqa --prefill 1024"),
+            ("xeon-8-f16", "--mode int8-int8 --config 2x4x8 --prefill 512"),
+        ):
+            self.assertEqual(
+                parse("--preset", name, "--repeats", "3"),
+                parse(*(common + " " + flags + " --repeats 3").split()),
+            )
+        brief = parse("--preset", "xeon-8-fast", "--chunk-sec", "60", "--prefill", "512")
+        self.assertEqual((brief["chunk_sec"], brief["prefill"]), (60, 512))
+        normal = parse()
+        self.assertEqual(
+            (normal["chunk_sec"], normal["prefill"], normal["schedule"], normal["vnni_gqa"]),
+            (60, 512, "contiguous", False),
+        )
+        for bad in (
+            "--config 1x8x4",
+            "--mode baseline",
+            "--head-attn",
+            "--kv q8",
+            "--vnni-gqa",
+        ):
+            with patch.object(sys, "stderr", io.StringIO()), self.assertRaises(SystemExit):
+                parse("--preset", "xeon-8-f16", *bad.split())
+
     def test_amx_frontend(self):
         self.assertTrue(requires_amx("compare", []))
         self.assertTrue(requires_amx("run", ["--amx-attn"]))

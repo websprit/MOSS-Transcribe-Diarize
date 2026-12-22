@@ -26,6 +26,28 @@ cat "$WORK/screen/comparison.csv"
 
 `setup.sh` 会检查来宾 CPU 特性、构建本机程序、执行 AMX 完整自检，再下载并校验模型。首次准备需要访问 GitHub、PyPI 和 Hugging Face。模型准备完成后可断网推理。纯 CPU 构建与仿真使用新的工作目录，把最后一个参数改成 `cpu` 或 `simulate`。仿真可在 Apple Silicon 上运行，计时不能代表 Xeon。CPU 模式仅跑基线。
 
+### 用一小时连续会议复测 Xeon
+
+下列命令从原始 S01 录音取前 3,600 秒，保留四人的自然交接和重叠。评分在计时结束后读取人工标注。换成自己的 16 kHz、单声道 PCM16 WAV 时，可以省去准备音频及 `--textgrid` 参数。
+
+```bash
+python "$BENCH/prepare_audio.py" --continuous --download --raw "$WORK/raw" --out "$WORK/wav"
+python "$BENCH/benchmark.py" "$WORK" "$WORK/wav/s01-1h.wav" "$WORK/hour-fast" \
+  --preset xeon-8-fast --textgrid "$WORK/raw/S01.TextGrid" --repeats 3
+cat "$WORK/hour-fast/comparison.csv"
+```
+
+两种预设均使用 2 进程、每进程 4 线程、120 秒窗、按活跃度调度、AMX INT8 编码投影、两段 BF16 注意力和 AVX-512 GELU、VNNI 解码投影。全场声纹由 CAM++ 离线匹配。
+
+| 预设 | 每进程槽数 | AMX 预填充投影 | 每块上限 | 解码 KV |
+|---|---:|---|---:|---|
+| `xeon-8-fast` | 16 | BF16 | 1,024 行 | INT8 |
+| `xeon-8-f16` | 8 | INT8 | 512 行 | F16 |
+
+`f16` 仅描述解码缓存，两组都使用完整网络的混合量化权重。预设允许覆盖 `--chunk-sec`、`--prefill` 和 `--schedule`。如果要单独改变投影或线程布局，使用下方的显式开关。默认不启用预设。
+
+### 自选内核和线程布局
+
 默认依次运行 `baseline`、`int8-off`、`int8-int8`、`int8-bf16`、`bf16-bf16`。模式的前后部分分别是编码器和预填充。可用 `--mode` 指定其他组合，`int8g` 按 256 个输入通道分别缩放。对照组沿用同一个二进制、同一份 Q8/Q4 模型和同一批量解码实现。单独加 `--amx-attn` 时，仅对照组以外的配置切换到 BF16 注意力。默认 60 秒切窗，2 进程 × 每进程 4 线程 × 4 个解码槽。槽位共享一个线程池。
 
 ```bash
@@ -65,7 +87,7 @@ python "$BENCH/benchmark.py" "$WORK" meeting.wav "$WORK/vnni" \
 "$WORK/build/moss-check-gqa" --check-vnni-gqa
 ```
 
-自检用独立的量化实现和双精度参考核对多槽换位、重填和不整块的尾部。每次推理另核对前缀长度及逐层头数。该检查保证量化路径按设计执行。INT8 会改变生成内容，个别窗口可能出现严重时间越界。用相同输入对比 F16 解码，检查原始时间、识别和说话人错误后再选择。默认关闭。
+自检用独立的量化实现和双精度参考核对多槽换位、重填和不整块的尾部。另用长度 1 至 48 的输入逐位核对值向量的加权和与顺序 FP32 乘加结果。每次推理再核对前缀长度及逐层头数。INT8 会改变生成内容，个别窗口可能出现严重时间越界。用相同输入对比 F16 解码，检查原始时间、识别和说话人错误后再选择。默认关闭。
 
 ### 编码器激活和预填充注意力
 
