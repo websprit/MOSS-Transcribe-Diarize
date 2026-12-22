@@ -49,7 +49,31 @@
       "package_sha256": "6bf5159b68a915ba02cfac2bc637a3ebc80dc68a37c4da92cb2e6cdad801f08f",
       "binary_sha256": "c39cdc6ffc0aa6da012785abeefad50834153c2137c4a9323eaec054a1f30a70",
       "arch_prctl_accepted": true,
-      "xfd_first_use": 6
+      "xfd_first_use": 6,
+      "compilation": "Linux amd64 release flags, GCC 12.2"
+    },
+    {
+      "backend": "Bochs, emulated Sapphire Rapids, Debian x86-64",
+      "projections": {
+        "cases": 135,
+        "values": 204480,
+        "max_abs": 0.0
+      },
+      "attention": {
+        "cases": 6,
+        "values": 25856,
+        "max_abs": 0.0
+      },
+      "model": "sapphire_rapids",
+      "virtual_cpus": 1,
+      "bochs": "cd8828ff9a2d9c0cc35075aba8ac53a9029cce72",
+      "patch_sha256": "072503792ca093b82694e4bfe3910f9e1e27117cea040cb5ebebe8dc0d593d1b",
+      "kernel": "6.1.0-59-cloud-amd64",
+      "package_sha256": "6bf5159b68a915ba02cfac2bc637a3ebc80dc68a37c4da92cb2e6cdad801f08f",
+      "binary_sha256": "26d5c18fac5aaa778381c0786a02eebd54ff976dc11a4b60c4f0c815ac834732",
+      "arch_prctl_accepted": true,
+      "xfd_first_use": 6,
+      "compilation": "Linux amd64 with -march=sapphirerapids instead of -march=native, GCC 12.2"
     }
   ]
 }

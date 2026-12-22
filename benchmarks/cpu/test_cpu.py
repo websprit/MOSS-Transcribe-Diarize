@@ -38,6 +38,110 @@ from sweep import stage_times
 
 
 class CpuTests(unittest.TestCase):
+    def test_amx_probe(self):
+        from probe_amx import preflight, xstate
+
+        def guest(op, argument):
+            if op == 0x1023:
+                self.assertEqual(argument, 18)
+            else:
+                self.assertIn(op, (0x1021, 0x1022))
+                argument.value = 3 << 17
+
+        self.assertTrue(xstate(guest))
+        self.assertFalse(xstate(lambda op, arg: None))
+
+        def denied(op, argument):
+            if op == 0x1022:
+                argument.value = 1 << 17
+            else:
+                guest(op, argument)
+
+        self.assertFalse(xstate(denied))
+
+        host = {
+            "platform": "Linux-test",
+            "architecture": "x86_64",
+            "logical_cpus": 8,
+            "allowed_cpus": list(range(8)),
+            "translated_test": False,
+            "isa": sorted(AMX),
+        }
+        flags = "flags : " + " ".join(sorted(AMX))
+        with patch("probe_amx.xstate", return_value=True) as call:
+            result = preflight(host, flags)
+            self.assertTrue(result["candidate"])
+            self.assertTrue(result["eight_vcpu_visible"])
+            call.assert_called_once()
+            call.reset_mock()
+            missing = preflight(host, flags + "\nflags : avx2 fma")
+            self.assertIn("amx_tile", missing["missing_flags"])
+            self.assertFalse(missing["candidate"])
+            self.assertFalse(
+                preflight(dict(host, translated_test=True), flags)["candidate"]
+            )
+            self.assertFalse(
+                preflight(dict(host, architecture="arm64"), flags)["candidate"]
+            )
+            call.assert_not_called()
+        with patch("probe_amx.xstate", side_effect=PermissionError(1, "denied")):
+            result = preflight(host, flags)
+            self.assertFalse(result["candidate"])
+            self.assertEqual(result["xstate_errno"], 1)
+
+    def test_decode_replay(self):
+        from decode_replay import replay, scenarios
+
+        # Slots start with 3 and 1 tokens. Refill the second with a zero
+        # token window, then a 2-token window. Both finish at step three.
+        self.assertEqual(replay([3, 1, 0, 2], 2), (3, 6, 6 * 896))
+        self.assertEqual(replay([0, 0], 1), (0, 0, 0))
+        self.assertEqual(replay([38], 1), (38, 38, 37 * 896 + 960))
+        rows = list(scenarios([3, 1, 0, 2], group_chunks=2))
+        self.assertEqual(len(rows), 16)
+        by_config = {(r["workers"], r["slots"], r["schedule"]): r for r in rows}
+        self.assertEqual(by_config[1, 2, "contiguous"]["total_steps"], 5)
+        self.assertEqual(by_config[2, 2, "contiguous"]["max_worker_steps"], 3)
+        self.assertEqual(by_config[2, 1, "interleave"]["max_worker_steps"], 3)
+        self.assertTrue(all(r["tokens"] == 6 for r in rows))
+
+    def test_replay_requires_a_complete_trace(self):
+        from decode_replay import verified_lengths
+
+        sample = {
+            "profile": {
+                "chunks": 2,
+                "complete_eos": 2,
+                "chunk_seconds": 60,
+                "audio_s": 120.0,
+                "generated": 5,
+            },
+            "runs": [
+                {
+                    "input_offsets_s": [0.0, 60.0],
+                    "slots": 2,
+                    "mean_active_slots": 1.6667,
+                }
+            ],
+            "windows": [
+                {"offset": 0, "duration": 60, "generated": 2},
+                {"offset": 60, "duration": 60, "generated": 3},
+            ],
+        }
+        self.assertEqual(verified_lengths(sample), [2, 3])
+        for change in (
+            {"mean_active_slots": 1.4},
+            {"input_offsets_s": [0, 0]},
+            {"input_offsets_s": [0]},
+            {"slots": 0},
+        ):
+            invalid = {**sample, "runs": [{**sample["runs"][0], **change}]}
+            with self.assertRaises(ValueError):
+                verified_lengths(invalid)
+        sample["profile"]["complete_eos"] -= 1
+        with self.assertRaises(ValueError):
+            verified_lengths(sample)
+
     def test_image_ids_survive_platform_export(self):
         from image_ids import image_ids
 

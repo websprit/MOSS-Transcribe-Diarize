@@ -36,6 +36,8 @@ CC=clang CXX=clang++ bash "$BENCH/emulation/run.sh" \
 
 `run-*/serial.log` 记录来宾内核和自检结果。`engine=hardware` 表示来宾执行了编译为硬件指令的分支。这里的 CPU 仍是软件模拟的 Sapphire Rapids。`vm.log` 中出现 `AMX first-use XFD #NM`，随后两组检查完成且来宾返回零才视为通过。Bochs 收到 ACPI 关机命令后可能以非零值退出，因此脚本检查来宾的完成标志和具体计数。不要将模拟器的 IPS、时钟或来宾运行时间用于性能推算。
 
+两次来宾验证分别使用离线包的 AMX 二进制，以及 GCC 12.2 开启 `MTD_NATIVE_AMX=ON`、将 `-march=native` 替换为 `-march=sapphirerapids` 的交叉编译版本。两个版本都通过了相同测试，均记录到 6 次 XFD 首次使用异常。[编译版本及自检计数](../results/amx-check.json)中保存了各自的可执行文件 SHA-256。
+
 ## 补丁范围和局限
 
 - 该修订的 [AMX 指令实现](https://github.com/bochs-emu/Bochs/blob/cd8828ff9a2d9c0cc35075aba8ac53a9029cce72/bochs/cpu/avx/amx.cc) 将有符号分量按无符号字节扩展，正负交替用例首先暴露了偏差。补丁在所有带符号输入位置显式转为 8 位有符号值。计算参考逻辑独立于 Bochs。指令语义参见 [Intel 软件开发手册](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)。

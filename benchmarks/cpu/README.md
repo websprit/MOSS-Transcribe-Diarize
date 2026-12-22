@@ -6,6 +6,8 @@
 
 ## 1. 真机快速开始
 
+新开的实例可以先在仓库根目录运行 `python3 -S benchmarks/cpu/probe_amx.py`。它只用 Python 标准库，在下载模型前检查 CPU 指令和 Linux 权限。`candidate=true` 后还要在实际运行环境中通过指令自检。[如何读检查结果](../../docs/amx.md)。
+
 从仓库根目录执行。Ubuntu 24.04 示例使用 Python 3.12、GCC 13、CMake 和 util-linux。已有 `uv` 时安装脚本优先使用它创建独立环境。程序不修改主项目的 Python 路径和默认推理行为。
 
 ```bash
@@ -116,6 +118,14 @@ python "$BENCH/sweep.py" meeting.wav --cli "$CLI" --model "$MODEL" \
 `stages.csv` 给出各轮墙钟贡献。时间最长的工作进程里分别合计编码、预填充、解码时间，再加上串行在后的声纹阶段。启动开销和计时残差进入 `other_s`。`worker_gap_s` 是最长和最短进程的时间差。`margin_s` 用按音频时长折算的目标减去最慢一轮。多次复测 `unique_outputs` 大于 1 时，可根据 `segments_sha256` 和 JSON 查找变化。
 
 `measurements.jsonl` 还记录子进程及其已回收后代消耗的 CPU 秒、平均占用逻辑 CPU 数、主缺页次数。Linux 能读取时另记来宾全局 `guest_steal_pct`、所处 cgroup 的 `cgroup_throttled_s` 和 `cgroup_lifetime_peak_mib`。后者跨越该 cgroup 的整个生命周期，可能包括更早的任务。RSS 每 250 毫秒抽样，短峰值可能漏计，共享页可能重复计数。
+
+### 用一次完整结果回放不同槽数
+
+```bash
+python "$BENCH/decode_replay.py" "$WORK/hour/int8-bf16/2x4x4-0.json" > "$WORK/slots.csv"
+```
+
+把示例路径改为实际那轮输出。仅适用于本分支默认 prompt、整 60 秒窗和混合 Q8/Q4 模型。该脚本在原始 JSON 上校验 EOS、每个窗口的生成量、输入分组和记录的活跃槽均值，只导出数值及调度名称。输出列 `total_steps`、`max_worker_steps`、`mean_active` 分别是解码总步数、最忙进程步数、平均活跃槽数。默认每进程每次最多 30 窗，可用 `--group-chunks` 改变假设。GB 各列的计算口径与限制见[一小时回放](../../docs/amx.md)。
 
 ### CPU 内核选择
 
