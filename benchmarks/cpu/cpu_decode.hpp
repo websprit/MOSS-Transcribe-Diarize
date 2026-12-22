@@ -26,7 +26,7 @@ class Cache {
     const ggml_type type;
     const int capacity, splits; // splits is the number of independent time series per slot
     Cache(const mt::Config &c, ggml_type type, int length, int slots, bool by_head,
-          const Cache *previous = nullptr)
+          const Cache *previous, bool prefix_only)
         : ctx(mt::make_ctx(256 * 1024, true)), type(type), capacity(length),
           splits(by_head ? c.text_kv_heads : 1) {
         for (int i = 0; i < 2 * c.text_layers; i++)
@@ -34,7 +34,8 @@ class Cache {
                                               int64_t(capacity) * slots * splits));
         memory.reset(ggml_backend_alloc_ctx_tensors(ctx.get(), mt::backend()));
         require(bool(memory), "KV cache allocation failed");
-        ggml_backend_buffer_clear(memory.get(), 0);
+        if (!prefix_only)
+            ggml_backend_buffer_clear(memory.get(), 0);
         if (previous) {
             require(previous->splits == splits && previous->type == type, "cannot change live cache layout");
             require(previous->capacity < capacity, "cannot shrink live cache");
@@ -238,7 +239,13 @@ class Decoder {
             int wanted = cache ? cache->capacity * 2 : 1024;
             int growth = std::max(round_up(span, 256), wanted);
             int capacity = std::min(round_up(limit, 256), growth);
-            cache = std::make_unique<Cache>(c, type, capacity, compact ? 1 : slots, paired, cache.get());
+            // A fixed-size F16 cache never copies unused rows during growth.
+            // AMX prompt attention and paired decode only read the prefix
+            // written by set_rows. Slot moves also copy just that prefix.
+            // Keep zero padding for ggml and for all growable caches.
+            const bool prefix_only = !cache && length == limit && paired && !compact && w.tiled_prompt();
+            cache = std::make_unique<Cache>(c, type, capacity, compact ? 1 : slots, paired, cache.get(),
+                                            prefix_only);
         }
         return span;
     }
