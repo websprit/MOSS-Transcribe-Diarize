@@ -27,7 +27,7 @@ MOSS-Transcribe-Diarize 0.9B supports 50+ languages.
 
 **Start here:** [Run locally](#quickstart) · [Subtitle Web app](#subtitle-web-app) · [0.9B model weights](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) · [Evaluation](#evaluation) · [Fine-tuning guide](FINETUNING.md)
 
-[Experimental Intel AMX CPU runner](benchmarks/cpu/README.md) · [Implementation and validation](docs/amx.md) · [Linux and Docker benchmarks](benchmarks/cpu/linux.md). [Native Xeon measurements](docs/amx.md#xeon-单线程实测) cover single-threaded kernels.
+[Intel AMX CPU runner](benchmarks/cpu/README.md) · [Native Xeon results](docs/amx.md#xeon-连续一小时实测) · [Linux and Docker benchmarks](benchmarks/cpu/linux.md). On an 8-vCPU Xeon, the mixed-precision GGUF runner transcribed and diarized the first hour of MS-Bench S01 in **4 min 18 s** with 120-second windows. It identified four speakers without a supplied speaker count. Word error was 39.17% and diarization error was 41.17%. We used the annotations after inference to select the configuration. See the [ten runs](benchmarks/cpu/results/xeon-s01-auto.csv).
 
 ## News
 

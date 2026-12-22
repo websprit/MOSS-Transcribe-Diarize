@@ -1,10 +1,10 @@
 # 一小时会议在 15 分钟内转完，8 vCPU 能做到吗
 
-**本分支首先验证 Intel AMX。** [快速开始](../benchmarks/cpu/README.md)和[指令与质量验证](amx.md)针对 Linux、8 vCPU 和 32 GB。优先实测 [AWS m8i.2xlarge 或 m7i.2xlarge](https://docs.aws.amazon.com/ec2/latest/instancetypes/gp.html)，两者都是 4 核 8 线程。若能在同区同价位租到 8 个物理核的 AMD EPYC，再以相同输入和完整耗时比较。尚无证据能断言 AMX 对整个转写流程最快。
+**已在 4 核 8 线程 Xeon 上通过连续一小时计时验收。** [Xeon 整场实测](amx.md#xeon-连续一小时实测)使用 MS-Bench S01 的前 3,600 秒，包含模型加载、转写、全场声纹以及写盘。使用[源码预设](../benchmarks/cpu/README.md#用一小时连续会议复测-xeon)可以复现。其他处理器、云实例和录音的性能需要单独测量。
 
 以下报告记录这次实现之前的算法筛选和基线。早期 C++ 实验使用本地原型和固定形状 CAM++，公开版重新实现了 CPU 入口和批量解码器，改用公开的动态形状声纹模型。两者的混合 GGUF 经校验完全相同，推理程序与声纹实现不同。下文早期测量不能当作公开版跑分。新版记录见[质量对照](../benchmarks/cpu/results/amx-quality.csv)。
 
-**结论的边界**　这条代码路径能在 CPU 上高效处理真实中文多人会议。当前缺少原生 8 vCPU、32 GB 的 x86 实例，无法承诺 900 秒内完成。已有云机仅 952 MiB 内存，受共享算力和磁盘换页限制。下文的 Apple CPU 数据用于比较算法和实现，amd64 转译数据仅用于验证二进制兼容性。没有从这些数字直接换算 EPYC 或 Xeon 耗时，也没有租用新实例。
+**早期数据的适用范围**　当时的云机只有 952 MiB 内存，受共享算力和磁盘换页限制。下文的 Apple CPU 数据用于比较算法和实现，amd64 转译数据仅用于验证二进制兼容性。Xeon 的整场耗时来自原生执行。
 
 [一条命令运行离线镜像](../benchmarks/cpu/linux.md) · [本地构建与复测](../benchmarks/cpu/README.md) · [原生 AMD 测试与算力预算](cpu-engine.md) · [候选机器与计算费](cpu-cloud.md) · [后端和外部跑分](cpu-backends.md) · [脱敏计时与质量数据](../benchmarks/cpu/results/)
 

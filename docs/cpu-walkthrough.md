@@ -11,7 +11,7 @@ MOSS 在一次生成中写出时间、说话人编号和正文。`amx-cpu` 的�
 | 本地音视频怎样变成字幕 | [app/cli.py](../moss_transcribe_diarize/app/cli.py#L47) | HF 或 vLLM → 原文、片段 JSON、SRT、ASS，可选 FFmpeg 烧录 |
 | 浏览器任务怎样执行 | [server.py](../moss_transcribe_diarize/app/server.py#L109) → [jobs.py](../moss_transcribe_diarize/app/jobs.py#L350) | 上传后入队，转写完成进 `waiting_review`，渲染后进 `done` |
 | 本地模型怎样理解声音 | [inference_utils.py](../moss_transcribe_diarize/inference_utils.py#L159) → [处理器](../moss_transcribe_diarize/processing_moss_transcribe_diarize.py#L216) → [模型](../moss_transcribe_diarize/modeling_moss_transcribe_diarize.py#L205) | 把语音投影到文本嵌入空间，整条音频调用一次 `generate` |
-| 怎样用独立 CPU 引擎转写 | [run.py](../benchmarks/cpu/run.py) → [cpu_main.cpp](../benchmarks/cpu/cpu_main.cpp) → [speaker.py](../benchmarks/cpu/speaker.py#L151) | 每窗局部片段 → 全场 JSON，声纹按需启用 |
+| 怎样用独立 CPU 引擎转写 | [run.py](../benchmarks/cpu/run.py) → [cpu_main.cpp](../benchmarks/cpu/cpu_main.cpp) → [speaker.py](../benchmarks/cpu/speaker.py#L152) | 每窗局部片段 → 全场 JSON，声纹按需启用 |
 | 怎么对比不同加速方案 | [benchmark.py](../benchmarks/cpu/benchmark.py) → [sweep.py](../benchmarks/cpu/sweep.py) → [review.py](../benchmarks/cpu/review.py) | 相同音频、不同配置的耗时、完整性和可选参考评分 |
 | 如何训练 | [finetune.py](../finetune.py#L46) | JSONL → 提示和音频加目标文本 → 监督微调 |
 
@@ -81,9 +81,13 @@ MOSS 在一次生成中写出时间、说话人编号和正文。`amx-cpu` 的�
 | `--simd-gelu` | AVX-512 的偏置加 GELU。与 AMX 编码投影组合时，每个线程在临时行上计算激活，随后直接打包给 FFN 的第二次投影 | [激活与打包](../benchmarks/cpu/cpu_gelu.hpp) |
 | `--amx` | ggml 自带的 AMX 权重布局，和自定义 AMX 开关互斥 | [参数校验](../benchmarks/cpu/run.py) · [权重重排](../benchmarks/cpu/cpu_weights.hpp) |
 
-**逐 token 解码用哪些内核？** 预填充通常一次处理数百行，可复用打包后的权重。增量阶段每槽只有 1 行，每进程最多 [16 槽](../benchmarks/cpu/cpu_main.cpp)。即使有 16 个活跃槽，也不会计入 AMX 预填充。默认用 ggml 计算语言层、词表投影及 Flash Attention。加 `--vnni-decode` 后，[VNNI 内核](../benchmarks/cpu/cpu_vnni.hpp)按 16 个输出通道重排 Q4_0 系数，用 Q8_0 激活计算全部 113 个投影。每个 32 元素块只需一次零点校正，累加器保留 FP32。超过 8 槽时按约 128 KiB 的权重条带交替计算两个批次，减少重读整张词表的流量。
+**逐 token 解码用哪些内核？** 预填充通常一次处理数百行，可复用打包后的权重。增量阶段每槽只有 1 行，每进程最多 [16 槽](../benchmarks/cpu/cpu_main.cpp)。即使有 16 个活跃槽，也不会计入 AMX 预填充。默认用 ggml 计算语言层、词表投影及 Flash Attention。加 `--vnni-decode` 后，[VNNI 内核](../benchmarks/cpu/cpu_vnni.hpp)按 16 个输出通道重排 Q4_0 系数，用 Q8_0 激活计算全部 113 个投影。每个 32 元素块只需一次零点校正，累加器保留 FP32。每组 256 字节系数和 32 字节尺度分别连续存放，使 64 字节载入不跨缓存行，权重总字节数不变。超过 8 槽时按约 128 KiB 的权重条带交替计算两个批次，减少重读整张词表的流量。
 
 加 `--paired-gqa` 时，[成对查询实现](../benchmarks/cpu/cpu_gqa.hpp)用每个 KV 头同时服务两个查询头。它只在逐 token 解码阶段启用，要求 F16 KV，按各槽的有效位置读取历史，不再为每个槽构建掩码。[`gqa_evidence`](../benchmarks/cpu/run.py) 要求每个非 EOS token 对应 28 层 × 8 个 KV 头，共 224 次查询对计算。判断收益时要同时看活跃槽数、KV 长度、输出 token 数和总时间。
+
+[AVX-512F 与 DQ 路径](../benchmarks/cpu/cpu_gqa.hpp#L155)一次对八个位置计算两行分数，按原有加法顺序归约，剩余位置逐个计算。两行结果各占八个向量寄存器，按时间顺序累加值向量。[自检](../benchmarks/cpu/test_gqa.cpp)同时比较旧路径与新路径的浮点位模式，并用独立 FP64 算法检查完整注意力输出。[AMX 注意力](../benchmarks/cpu/amx_attention.hpp)的键、值、概率和分数按 64 字节对齐，尾块补零。
+
+`--static-kv` 启动时预留最大上下文。F16 缓存配合 AMX 预填充注意力和成对解码时，内核只读取已写的有效前缀，槽位移动也只复制有效行。这个组合可[省去整块清零](../benchmarks/cpu/cpu_decode.hpp#L246)，降低短窗口实际驻留的内存。[槽位测试](../benchmarks/cpu/check_slots.py)对比动态与固定分配，使用三个窗口填充两个槽，并改变第二个槽的内容。
 
 再加 `--vnni-gqa` 会改变解码精度。[紧凑缓存](../benchmarks/cpu/cpu_gqa_int8.hpp)为每个进程复用一个 F16 预填充槽。每层的有效前缀随后写入目标槽，每个头把 16 个相邻位置的键排成 VNNI 整数点积所需的字节顺序。每头每位置存 256 个有符号字节、2 个 FP32 尺度和 1 个整数校正项，共 268 字节。每个位置约 58.6 KiB，另计临时槽和填充。槽位压紧只交换持有缓存的对象。[`compact_evidence`](../benchmarks/cpu/run.py) 分别核对写入的前缀和生成的查询对。数值自检只验证量化后的运算，整场还需检查文本、说话人和裁剪前时间戳。
 
@@ -95,9 +99,10 @@ MOSS 在一次生成中写出时间、说话人编号和正文。`amx-cpu` 的�
 
 同一位发言人在第一窗叫 `S01`，第二窗可能变成 `S02`。只按数字合并会把人弄混。CPU 代码先完成所有窗口的转写，再执行以下处理。
 
-- [`clean_audio`](../benchmarks/cpu/speaker.py#L74) 按“窗口、局部编号”收集语音，尽量剔除其他人说话的区间及两侧 0.1 秒。干净部分不足半秒时退回最长原始发言。最终不足约 1/3 秒会跳过特征提取。
-- [`CamPlus.extract`](../benchmarks/cpu/speaker.py#L136) 取最多 3 个约 3 秒的片段，计算 80 维滤波器组特征，用 ONNX 模型提取 192 维声纹，合成单位向量。
-- [`cluster`](../benchmarks/cpu/speaker.py#L251) 默认用累计至少 5 秒的局部说话人建簇。采用余弦距离和平均连接，默认距离阈值 0.45。短样本分给最近中心，可靠样本不足两个时改用顺序匹配。全场编号仅在当前录音中有效。`online` 在这里表示按顺序匹配，整条调度仍在转写完成后执行。
+- [`clean_audio`](../benchmarks/cpu/speaker.py#L75) 按“窗口、局部编号”收集语音，尽量剔除其他人说话的区间及两侧 0.1 秒。干净部分不足半秒时退回最长原始发言。最终不足约 1/3 秒会跳过特征提取。
+- [`CamPlus.extract`](../benchmarks/cpu/speaker.py#L137) 取最多 3 个约 3 秒的片段，计算 80 维滤波器组特征，用 ONNX 模型提取 192 维声纹，合成单位向量。
+- [`cluster`](../benchmarks/cpu/speaker.py#L277) 默认用累计至少 5 秒的局部说话人建簇。采用余弦距离和平均连接，默认距离阈值 0.45。短样本分给最近中心，可靠样本不足两个时改用顺序匹配。全场编号仅在当前录音中有效。`online` 在这里表示按顺序匹配，整条调度仍在转写完成后执行。
+- [`--link recurrent`](../benchmarks/cpu/speaker.py#L254) 只复核长发言集中在同一窗口的簇。先冻结在至少两个窗口有长发言的中心，再为每个孤立簇找最相似的中心。相似度达到已有长发言阈值 0.36 才合并。只出现过一次的独立来宾可以保留。匹配不需要参考人数，仍可能把音色相似的两个人合并。
 - [`merge`](../benchmarks/cpu/run.py) 把片段裁到窗内，再加上原始偏移。以第二个 60 秒窗为例，`[59.12, 60.02]` 变为 `[119.12, 120.00]`。未开声纹时局部 `S02` 变为 `C0001-S02`。开启后若映射缺失，会回填 `S01` 并增加 `unmatched_segments`，复核时要看计数。
 
 原应用另有[逐字符解析器](../moss_transcribe_diarize/transcript_parser.py#L19)。读到候选结束时间后，等待下一个 `[` 或 `close()` 才提交片段，这样正文中的部分数字方括号能保留。CLI 和 Web 都显式传入 [`postprocess=False`](../moss_transcribe_diarize/app/jobs.py#L395)，保留原始分段。[ASS 导出](../moss_transcribe_diarize/subtitle/export.py#L65) 通过不同垂直位置显示重叠发言。Web 每个 `JobManager` 有一个后台工作线程，重启后中断任务标为失败，已保存片段可直接编辑和重新渲染。
@@ -106,7 +111,7 @@ MOSS 在一次生成中写出时间、说话人编号和正文。`amx-cpu` 的�
 
 ## 6　质量和速度如何判断
 
-[评分实现](../benchmarks/cpu/score.py#L41) 按汉字、连续字母数字串计数。CER 按时间拼接比较文本。cpCER 按人拼接后求使编辑距离最小的说话人对应关系，重叠发言时它可以低于 CER。DER 按时间计算漏检、误检和说话人混淆，包含重叠语音，边界容差为零。
+[评分实现](../benchmarks/cpu/score.py#L41) 按汉字、连续字母数字串计数。CER 按时间拼接比较文本。cpCER 按人拼接后求使编辑距离最小的说话人对应关系，重叠发言时它可以低于 CER。DER 按时间计算漏检、误检和说话人混淆，包含重叠语音，边界容差为零。评测还会核对全文件与标注范围内的标签数，以及按发言时间一对一配对后有多少人的发言时段有交集。这个配对与 cpCER 的最优配对可能不同，两者都不会改变实际输出。
 
 | 仓库记录 | CER | cpCER | DER | 可支持的结论 |
 |---|---:|---:|---:|---|
@@ -115,7 +120,9 @@ MOSS 在一次生成中写出时间、说话人编号和正文。`amx-cpu` 的�
 
 [早期 M3 Max 原型](../docs/cpu-performance.md#L26)曾将两场各 30 分钟会议的合计用时从 1,124.55 秒降到 234.88 秒。按[最慢进程分解](../benchmarks/cpu/results/m3-stages.csv#L2)，编码和预填充合计占约 70%，解释了优先优化这两段的原因。缩短到 30 秒窗只省 14.50 秒，却把 cpCER 从 19.54% 提到 23.68%。该原型使用旧版声纹实现，Xeon 上的性能需单独测量。
 
-**怎样验收整场速度？** 8 vCPU、32 GB，单条连续一小时会议在 900 秒内完成，包含加载、切窗、转写、声纹、合并和写盘。[`outer_wall_s`](../benchmarks/cpu/sweep.py) 记录外层耗时，参考评分另计。并发进程的 `sum_*_s` 有重叠。[`hour_within_900s`](../benchmarks/cpu/benchmark.py) 仅检查部分环境、完整性条件和最慢一轮的时限，未强制 32 GB、三轮复测或准确率门槛。
+**怎样验收整场速度？** 8 vCPU、32 GB，单条连续一小时会议在 900 秒内完成，包含加载、切窗、转写、声纹、合并和写盘。[`outer_wall_s`](../benchmarks/cpu/sweep.py) 记录外层耗时，参考评分另计。并发进程的 `sum_*_s` 有重叠。[`hour_within_900s`](../benchmarks/cpu/benchmark.py) 检查部分环境、完整性条件和最慢一轮的时限，未强制 32 GB、三轮复测或准确率门槛。参见 [Xeon 计时、原始越界和质量复测](amx.md#xeon-连续一小时实测)。
+
+[按质量选窗](../benchmarks/cpu/choose_meeting.py)在推理结束后才读取标注。先核对哈希、窗口、时间戳、结束标记和匹配计数，再核对完整输出及标注覆盖区间内的实际人数。两项均符合参考人数且每位参考说话人经配对后至少有一段发言时间交集的完整结果才参与文字、说话人错误和耗时比较。用于选窗的录音属于调参数据。
 
 ## 7　已验证的边界与排查顺序
 

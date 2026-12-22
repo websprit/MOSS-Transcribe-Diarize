@@ -6,6 +6,12 @@
 
 ## 公开版 AMX
 
+- [自动识别人数的十轮对照](xeon-s01-auto.csv)均使用同一小时的公开录音。推理时不给定人数，结束后用人工标注核对。`count_matches` 要求文件和标注区间的输出人数都正确。`timing_integrity` 检查窗口、时间戳和发言映射。两项同时通过，且参考说话人经一对一匹配均有时间交集，才有资格参加排序（`eligible`），`selected` 标记依次按转写、按人拼接、分离错误和耗时选出的结果。`cli_sha256` 标识本轮实际使用的可执行文件。`output_group` 仅在同一张表内比较。
+- `amx_engine` 来自每个进程上报的硬件计数。`encoder_calls` 和 `prefill_calls` 是两阶段所有进程的投影调用次数。`amx_attention_heads` 与 `amx_prefill_attention_rows` 记录实际处理的编码注意力头和因果预填充查询行。解码阶段逐个非 EOS 词元校验 113 行 VNNI 投影和 224 对注意力查询。`vnni_gqa_pairs` 是 `gqa_pairs` 中使用 INT8 KV 的子集。
+- [前期 Xeon 计时实验](xeon-s01.csv)逐轮记录 MS-Bench S01 的前 3,600 秒。[实验设置及结论](../../../docs/amx.md#xeon-连续一小时实测)。`mode` 依次表示编码和预填充投影，`decode_kv` 指增量解码缓存。窗口、量化、调度和线程布局都可能影响结果。相同 `output_group` 表示序列化片段的 SHA-256 相同，覆盖文字、时间、局部和全局说话人及窗口编号。
+- `outer_wall_s` 是单轮耗时，`encode_s`、`prefill_s` 和 `decode_s` 取自累计用时较长的进程。`speaker_merge_s` 是声纹与合并，`other_s` 含加载、切窗和写盘等其余时间。`hour_within_900s` 衡量一小时的速度及完整性，前期实验按同一方案各轮的最慢时间判定，十轮对照按每次独立运行判定。它不检查人数。空值表示缺少验收条件，保留这些行以便排查。完整性与识别准确度分开衡量。
+- 英语按连续字母数字串计算，`wer`、`cpwer` 包含事件标记，`lexical_wer`、`lexical_cpwer` 额外去除标记。所有错误率单位为百分数。`speech_s`、`missed_s`、`false_alarm_s` 和 `confusion_s` 的单位为说话人秒。DER 计入重叠发言，不留边界容差。
+
 - [AMX 质量比较](amx-quality.csv)记录同一条 600 秒中文会议上不同计算路径的 EOS、输出、错误率和矩阵计数。基线在宿主机原生运行，其余使用软件 tile 仿真，均不提供目标机器的速度排名。方法与适用范围见 [AMX 说明](../../../docs/amx.md)。
 - [三场会议复测](amx-meetings.csv)按 m0、m2、m3 的前 600 秒列出 20、6、6 组原始计数。首场与上一项重合。合并同一方案时对分子分母分别求和，依次计算 `edits / units`、`speaker_edits / units` 和 `der_error_s / speech_s`。
 - [说话人错误分解](amx-speaker-errors.csv)与上表逐行配对。`missed_s`、`false_alarm_s`、`confusion_s` 相加为 `der_error_s`。`local_missed_s` 是固定时间和局部标签、每个局部标签只能对应一个全场编号时必然保留的漏检量，已含在 `missed_s` 内。`overlap_s` 统计多人重叠的墙钟秒，`local_missed_during_overlap_s` 统计其间缺失的说话人秒，可能大于墙钟秒。[计算方法](../speaker_errors.py)。

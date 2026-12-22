@@ -1,6 +1,6 @@
 # Intel AMX 上的 MOSS 会议转写实验
 
-目标是在云厂商标称 **8 vCPU、32 GB** 的单机上，900 秒内完成一条 3,600 秒会议的转写、时间戳和全场说话人匹配。[Xeon 单线程测试](../../docs/amx.md#xeon-单线程实测)已验证原生 AMX 投影和注意力。整场验收还需计入语言模型解码和声纹处理。
+**8 vCPU Xeon 使用 120 秒窗，4 分 18 秒处理连续一小时。** [整场实测](../../docs/amx.md#xeon-连续一小时实测)包含加载完整混合量化模型、转写、时间戳、全场声纹匹配和 JSON 写盘。S01 自动得到 4 人，词错误率 39.17%，按人拼接的词错误率 40.27%，说话人分离错误率 41.17%。[十轮计时与评分](results/xeon-s01-auto.csv)
 
 [AMX 设计和验证](../../docs/amx.md) · [离线镜像](linux.md) · [早期实验](../../docs/cpu-performance.md) · [云机器型与报价](../../docs/cpu-cloud.md) · [结果索引](results/README.md)
 
@@ -28,23 +28,43 @@ cat "$WORK/screen/comparison.csv"
 
 ### 用一小时连续会议复测 Xeon
 
-下列命令从原始 S01 录音取前 3,600 秒，保留四人的自然交接和重叠。评分在计时结束后读取人工标注。换成自己的 16 kHz、单声道 PCM16 WAV 时，可以省去准备音频及 `--textgrid` 参数。
+下列命令从原始 S01 录音取前 3,600 秒，保留四人的自然交接和重叠。转写时不传入人数或标注。换成自己的 16 kHz 单声道 PCM16 WAV 时，略过第一行并替换输入路径即可。
 
 ```bash
 python "$BENCH/prepare_audio.py" --continuous --download --raw "$WORK/raw" --out "$WORK/wav"
-python "$BENCH/benchmark.py" "$WORK" "$WORK/wav/s01-1h.wav" "$WORK/hour-fast" \
-  --preset xeon-8-fast --textgrid "$WORK/raw/S01.TextGrid" --repeats 3
-cat "$WORK/hour-fast/comparison.csv"
+python "$BENCH/benchmark.py" "$WORK" "$WORK/wav/s01-1h.wav" "$WORK/hour" \
+  --preset xeon-8-meeting --no-reference
+cat "$WORK/hour/comparison.csv"
+# 仅在有人工标注时运行这一步
+python "$BENCH/choose_meeting.py" "$WORK/raw/S01.TextGrid" "$WORK/hour/int8-int8"
 ```
 
-两种预设均使用 2 进程、每进程 4 线程、120 秒窗、按活跃度调度、AMX INT8 编码投影、两段 BF16 注意力和 AVX-512 GELU、VNNI 解码投影。全场声纹由 CAM++ 离线匹配。
+三种预设均使用 2 进程、每进程 4 线程、120 秒窗、按活跃度调度、AMX INT8 编码投影、两段 BF16 注意力和 AVX-512 GELU、VNNI 解码投影。全场声纹由 CAM++ 离线匹配。转写结果在 `$WORK/hour/int8-int8/2x4x16-0.json`，各段的 `local_speaker` 是局部编号，`speaker` 是跨窗匹配后的编号。`profile.output_speakers` 是全场实际出现的编号总数。
 
 | 预设 | 每进程槽数 | AMX 预填充投影 | 每块上限 | 解码 KV |
 |---|---:|---|---:|---|
+| `xeon-8-meeting` | 16 | INT8 | 1,024 行 | F16，固定容量 |
 | `xeon-8-fast` | 16 | BF16 | 1,024 行 | INT8 |
 | `xeon-8-f16` | 8 | INT8 | 512 行 | F16 |
 
-`f16` 仅描述解码缓存，两组都使用完整网络的混合量化权重。预设允许覆盖 `--chunk-sec`、`--prefill` 和 `--schedule`。如果要单独改变投影或线程布局，使用下方的显式开关。默认不启用预设。
+`xeon-8-meeting` 同时打开 `--link recurrent` 和 `--static-kv`，每组最多 120 窗，推荐使用 32 GiB 级别的实例。另两种预设保留原有 `--link offline` 行为，可加 `--link recurrent` 做声纹复核。三种预设使用相同的混合量化权重，支持覆盖 `--link`、`--chunk-sec`、`--prefill` 和 `--schedule`。自定义投影或线程布局时使用显式开关。默认不启用预设。
+
+### 推理后按人工标注选窗
+
+人数来自各窗的说话人标签和 CAM++ 全场匹配。`--link recurrent` 检查只出现过一个窗口的声纹，如果它与跨窗反复出现的声纹足够相似，就合并编号。差异明显的独立发言者可以保留。下例用 `--no-reference` 禁用同名标注的自动发现，推理过程中不输入人数。所有测试结束后再让 `choose_meeting.py` 读取 TextGrid，核对实际输出。
+
+```bash
+for sec in 30 60 90 120; do
+  python "$BENCH/benchmark.py" "$WORK" "$WORK/wav/s01-1h.wav" "$WORK/auto-$sec" \
+    --no-reference --preset xeon-8-f16 --chunk-sec "$sec" --group-chunks 120 --link recurrent
+done
+python "$BENCH/choose_meeting.py" "$WORK/raw/S01.TextGrid" \
+  "$WORK"/auto-{30,60,90,120}/int8-int8
+```
+
+仅比较同一录音、同一标注的实验。结果中的 `input_group` 按参数顺序从 1 编号。任一轮人数不符、按发言时段一对一配对后有参考说话人找不到交集、有空窗、未匹配发言、丢段或原始时间越界超过 0.25 秒，整组退出候选。标注短于音频时只对覆盖区间计算错误率，同时检查覆盖区间与全文件的人数。程序依次比较文字编辑数、分说话人编辑数、DER 错误秒数，各自取同组最差值。三项持平才比较耗时中位数。没有合格方案时 `selected` 为 `null`。人数相同也可能存在错分，请核对 cpCER 和 DER。`time_matched_speakers` 是一对一匹配后发言时间有交集的人数。`mutual_best_speakers` 统计其中双方互为唯一最长交集的配对数。`min_speaker_recall_pct` 是逐人找回的发言时长占比中的最低值，未匹配的真人计零。后两项只作诊断。该筛选独立于一小时的计时验收。
+
+新生成的 `plan.json` 记录 WAV 的 SHA-256。不同音频会中止比较，即使时长相同。旧记录没有输入摘要时，结果中的 `audio_digest_verified` 为 `false`，请自行确认来自同一录音。选窗使用了这份标注，不能用入选结果推断对陌生会议的准确率。
 
 ### 自选内核和线程布局
 
@@ -136,7 +156,12 @@ python "$BENCH/benchmark.py" "$WORK" "$WORK/sample/meeting.wav" "$WORK/decode-gg
 python "$BENCH/benchmark.py" "$WORK" "$WORK/sample/meeting.wav" "$WORK/decode-paired" \
   --mode int8-bf16 --config 2x4x4 --paired-gqa
 python "$BENCH/check_slots.py" "$WORK" "$WORK/sample/meeting.wav" --paired-gqa
+# AMX 真机。验证跨窗复用解码槽以及静态与动态缓存的输出
+python "$BENCH/check_slots.py" "$WORK" "$WORK/wav/s01-1h.wav" \
+  --threads 8 --amx --paired-gqa --vnni-decode --check-static-kv
 ```
+
+`--static-kv` 预留每个槽的最大上下文。通过 `--amx-prefill-attn --paired-gqa` 使用 F16 解码缓存时，预填充和逐词元注意力都只会读取已经写入的前缀。该组合的固定容量缓存省去初始化时的大块清零，未用页面不必提前驻留。使用 ggml 掩码、可扩容缓存或 INT8 解码缓存时仍保留初始化。检查脚本在两个槽内处理三个 30 秒窗，换一次相邻发言，逐次核对静态和动态分配下的完整局部片段、词元数、结束标记与注意力执行计数。
 
 `--bench 4 9` 使用 4 个线程，五组交替排序的测试每组各重复 9 次，报告组内平均耗时的中位数，单位为微秒。它只测一层的单步注意力。整场选型应比较两份 `comparison.csv`，同时检查 `median_decode_s`、输出长度、错误率和总用时。`runs[].gqa_pairs` 必须等于该进程生成的非 EOS token 数乘 224。`--kv q8` 与此选项不兼容。
 
@@ -154,7 +179,8 @@ python "$BENCH/run.py" meeting.wav --cli "$CLI" --model "$MODEL" \
 - `--workers` 创建多个独立 CLI 进程，`--threads` 指每个进程的 ggml 线程数，`--slots` 指每个进程并行解码的片段数。解码槽共享权重，不单独拥有一组 CPU 线程。脚本会清除继承的 `MTD_*` 环境变量，显式选择 CPU 和参数。槽位不符、缺段、缺少结束标记或超出生成预算时会返回失败。
 - `--group-chunks` 默认 30。一个进程一次最多读入这么多窗口，再依次处理它负责的其余窗口组。降低它可以减少 PCM 峰值，但会增加模型加载次数。跨组使用同一录音的声纹。当前按时间均分任务，各进程结束后集中合并。
 - `--max-new` 是每片段的生成上限，默认 60 秒为 1440，120 秒为 2880。多槽最多 3072。密集语音触顶时先缩短窗口或增加预算，禁止把截断输出当加速结果。`--prefill` 默认 512，`--bwin` 是编码器一次合并的 30 秒窗口数，默认 1。
-- `--link offline` 对整场同一窗口内同一说话人的干净发言提取 CAM++ 特征，在全场按余弦距离做平均连接层次聚类。默认以至少 5 秒的发言建簇，相似度阈值 0.55，短发言分配给最近的中心。有效样本太少时回退到顺序匹配。`--link online` 是对照用的贪心合并，用于逐窗匹配对照。`--cam` 接受输入 `x [N,T,80]` 或 `fbank [1,1,300,80]`、输出 192 维的 CAM++ ONNX。
+- `--link offline` 对同一窗口内同一说话人的干净发言提取 CAM++ 特征，在全场按余弦距离做平均连接层次聚类。默认以至少 5 秒的发言建簇，相似度阈值 0.55，短发言分配给最近的中心。有效样本太少时回退到顺序匹配。`run.py --link online` 可用作逐窗贪心匹配对照。`--cam` 接受输入 `x [N,T,80]` 或 `fbank [1,1,300,80]`、输出 192 维的 CAM++ ONNX。
+- `--link recurrent` 在离线聚类后复核只在一个窗口有长发言的簇。只有与其他窗口反复出现的声纹中心的余弦相似度达到 0.36，才沿用最相近者的编号。该值沿用顺序匹配长发言的阈值。同一窗口的多个局部编号合计只算一次，已合并的簇不再参与其他合并。算法没有目标人数。多人音色相似时仍可能合并过度，短暂来宾也可能被漏掉。
 - `--cam-workers` 控制同时提取声纹的窗口数，源码默认 1。`--cam-threads` 为 ONNX 会话内部并行度，源码默认 2。镜像默认 `--cam-workers 8 --cam-threads 1`。声纹阶段在 ASR 结束后运行。使用 `--static-kv` 可以提前预留单个槽位的 KV 上限，适用于频繁扩容的密集语音。
 - `--schedule contiguous` 将原始音频分成若干连续区间，再按相同规则分窗。`--schedule interleave` 将各窗按原时间依次轮流交给进程。在聚类之前还原每一窗的绝对时间和全场次序。交替分配可能改善负载平衡，也可能导致每批最后一个槽位等待更久。编码器每次仍以 30 秒为单位处理。
 - `--schedule activity` 在计时内预读完整窗口。每 20 毫秒计算一次对数能量，根据全场和本窗的能量分位数估计活跃帧数。窗口按活跃帧数降序分配，每轮反转进程顺序，末尾不足一窗的音频仍放在最后。仅改变处理次序，不读取参考标注，不删除静音或修改采样点。依赖 NumPy。噪声、音乐和发言密度会影响估计，使用相同参数与 `interleave` 对照 `worker_gap_s` 和完整墙钟时间。
