@@ -275,6 +275,8 @@ esac
             "--paired-gqa --vnni-decode --simd-gelu"
         )
         for name, flags in (
+            ("xeon-8-meeting", "--mode int8-int8 --config 2x4x16 --link recurrent "
+                               "--static-kv --group-chunks 120 --prefill 1024"),
             ("xeon-8-fast", "--mode int8-bf16 --config 2x4x16 --vnni-gqa --prefill 1024"),
             ("xeon-8-f16", "--mode int8-int8 --config 2x4x8 --prefill 512"),
         ):
@@ -284,7 +286,10 @@ esac
             )
         brief = parse("--preset", "xeon-8-fast", "--chunk-sec", "60", "--prefill", "512")
         self.assertEqual((brief["chunk_sec"], brief["prefill"]), (60, 512))
+        override = parse("--preset", "xeon-8-meeting", "--link", "offline", "--group-chunks", "15")
+        self.assertEqual((override["link"], override["group_chunks"]), ("offline", 15))
         normal = parse()
+        self.assertEqual((normal["link"], normal["group_chunks"]), ("offline", 30))
         self.assertEqual(
             (normal["chunk_sec"], normal["prefill"], normal["schedule"], normal["vnni_gqa"]),
             (60, 512, "contiguous", False),

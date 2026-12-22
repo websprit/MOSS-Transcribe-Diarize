@@ -109,7 +109,8 @@ def main(argv):
   check-vnni
   check-gelu
   compare input.wav /work/test [--mode baseline --mode int8-bf16]
-  compare input.wav /work/hour --preset xeon-8-fast [--repeats 3]
+  compare input.wav /work/hour --preset xeon-8-meeting --no-reference
+  compare input.wav /work/fast --preset xeon-8-fast --link recurrent [--repeats 3]
   compare input.wav /work/control --preset xeon-8-f16
   score transcript.json reference.TextGrid
   speaker-errors transcript.json reference.TextGrid

@@ -13,11 +13,13 @@ sha256sum -c SHA256SUMS
 
 # 支持 AMX 的 Xeon，使用自己的单声道 PCM16、16 kHz 录音
 bash verify-8vcpu.sh --check-amx
-bash verify-8vcpu.sh --compare /path/to/meeting.wav hour-fast --preset xeon-8-fast
-cat hour-fast/compare/comparison.csv
+bash verify-8vcpu.sh --no-reference --compare /path/to/meeting.wav hour --preset xeon-8-meeting
+cat hour/compare/comparison.csv
 ```
 
-转写结果在 `hour-fast/compare/int8-bf16/2x4x16-0.json`。默认跑一次。验收时可追加 `--repeats 3`，对照 F16 解码缓存可换用 `--preset xeon-8-f16` 和新输出目录。两组使用相同的混合量化模型，预填充精度、块大小和每进程槽数有差异。下文给出对应的完整参数。
+转写结果在 `hour/compare/int8-int8/2x4x16-0.json`。默认跑一次，验收时可加 `--repeats 3`。预设 `xeon-8-meeting` 开启跨窗声纹匹配，自动估计人数。它使用 120 秒窗、2 个进程、每进程 4 个线程和最多 16 个解码槽，适合 32 GiB 级别的实例。人数及标签是否正确需单独复核。
+
+想测试更快的 INT8 解码缓存，可在新目录用 `--preset xeon-8-fast --link recurrent`。对应文件在 `compare/int8-bf16/2x4x16-0.json`。内存较少时可用 `--preset xeon-8-f16 --link recurrent` 将每进程槽数降到 8。精度与耗时会随录音变化。
 
 ### 自动识别人数并在转写后核对
 
@@ -32,7 +34,7 @@ bash verify-8vcpu.sh --choose-meeting meeting.TextGrid \
   run-{30,60,90,120}/compare/int8-int8 > selection.json
 ```
 
-`--no-reference` 阻止脚本自动挂载同名标注。`--choose-meeting` 仅读取标注与各次的结果目录，检查相同音频、逐窗完整性和全场人数。只有人数相符、无丢段、无未匹配发言、无空窗、正常结束且原始时间越界不超过 0.25 秒的配置才进入排序。依次比较文字错误、按人拼接错误、分离错误和耗时。每个目录应包含 `plan.json`、`measurements.jsonl` 和转写 JSON。返回的 `selected.input_group` 从第一个目录起按 1 编号。没有合格配置时 `selected` 为 `null`。没有人工标注时可只运行第一步，仍然自动输出人数，准确性需人工核实。
+`--no-reference` 阻止脚本自动挂载同名标注。`--choose-meeting` 仅读取标注与各次的结果目录，检查相同音频、逐窗完整性和全场人数。只有人数相符、一对一匹配后每位真人都有发言时间交集、无丢段、无未匹配发言、无空窗、正常结束且原始时间越界不超过 0.25 秒的配置才进入排序。依次比较文字错误、按人拼接错误、分离错误和耗时。`min_speaker_recall_pct` 给出匹配后最容易漏听的那个人有多少比例的发言时间被找回。每个目录应包含 `plan.json`、`measurements.jsonl` 和转写 JSON。返回的 `selected.input_group` 从第一个目录起按 1 编号。没有合格配置时 `selected` 为 `null`。没有人工标注时可只运行第一步，仍然自动输出人数，准确性需人工核实。
 
 ### 可选样本与常规 CPU 路径
 

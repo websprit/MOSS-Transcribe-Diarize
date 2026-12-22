@@ -233,8 +233,8 @@ def main(bundle=None):
     )
     parser.add_argument(
         "--preset",
-        choices=("xeon-8-fast", "xeon-8-f16"),
-        help="8-vCPU AMX runner with INT8 or F16 decode history. Defaults to 120 s windows.",
+        choices=("xeon-8-meeting", "xeon-8-fast", "xeon-8-f16"),
+        help="8-vCPU AMX, 120 s windows. The meeting preset links recurring voices automatically.",
     )
     parser.add_argument(
         "--mode",
@@ -254,9 +254,9 @@ def main(bundle=None):
         "--no-reference", action="store_true",
         help="Skip automatic .TextGrid discovery and scoring, even for a matching file.",
     )
-    parser.add_argument("--link", choices=("offline", "recurrent"), default="offline")
+    parser.add_argument("--link", choices=("offline", "recurrent"))
     parser.add_argument("--chunk-sec", type=int, choices=(30, 60, 90, 120))
-    parser.add_argument("--group-chunks", type=positive, default=30)
+    parser.add_argument("--group-chunks", type=positive)
     parser.add_argument("--prefill", type=positive)
     parser.add_argument(
         "--bwin",
@@ -280,6 +280,9 @@ def main(bundle=None):
     )
     parser.add_argument("--no-pin", action="store_true")
     args = parser.parse_args()
+    meeting = args.preset == "xeon-8-meeting"
+    args.link = args.link or ("recurrent" if meeting else "offline")
+    args.group_chunks = args.group_chunks or (120 if meeting else 30)
     if args.preset:
         if args.mode or args.config or args.head_attn or args.kv != "f16":
             parser.error(
@@ -287,14 +290,15 @@ def main(bundle=None):
             )
         fast = args.preset == "xeon-8-fast"
         if not fast and args.vnni_gqa:
-            parser.error("The xeon-8-f16 preset requires an F16 decode cache")
+            parser.error(f"The {args.preset} preset requires an F16 decode cache")
         args.mode = ["int8-bf16" if fast else "int8-int8"]
-        args.config = [(2, 4, 16 if fast else 8)]
+        args.config = [(2, 4, 16 if fast or meeting else 8)]
+        args.static_kv = args.static_kv or meeting
         args.amx_attn = args.amx_prefill_attn = args.simd_gelu = True
         args.paired_gqa = args.vnni_decode = True
         args.vnni_gqa = fast
         args.chunk_sec = args.chunk_sec or 120
-        args.prefill = args.prefill or (1024 if fast else 512)
+        args.prefill = args.prefill or (1024 if fast or meeting else 512)
         args.schedule = args.schedule or "activity"
     else:
         args.chunk_sec = args.chunk_sec or 60
