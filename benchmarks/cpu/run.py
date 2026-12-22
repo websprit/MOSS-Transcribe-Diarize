@@ -74,6 +74,11 @@ def add_decode_args(parser):
         help="Share each decoder K/V head between two queries. Requires --kv f16.",
     )
     parser.add_argument(
+        "--vnni-gqa",
+        action="store_true",
+        help="Pack F16 prompt history into an INT8 decode cache. Requires --paired-gqa and AVX-512 VNNI.",
+    )
+    parser.add_argument(
         "--vnni-decode",
         action="store_true",
         help="Run Q4_0 decoder projections with AVX-512 VNNI on x86.",
@@ -107,6 +112,29 @@ def gqa_evidence(log, requested, generated):
     if counts != ([str(expected)] if requested else []):
         raise RuntimeError("Unexpected paired GQA count. Verify the CLI and KV format.")
     return expected if requested else 0
+
+
+def prompt_lengths(log, count):
+    lengths = [
+        int(n) for n in re.findall(r"^CPU_RESULT .* prompt=(\d+)$", log, re.MULTILINE)
+    ]
+    if len(lengths) != count or min(lengths) <= 0:
+        raise RuntimeError("Missing or invalid prompt lengths")
+    return lengths
+
+
+def compact_evidence(log, requested, generated, count):
+    lines = re.findall(r"^VNNI_GQA.*$", log, re.MULTILINE)
+    prompts = prompt_lengths(log, count) if requested else []
+    pairs = generated * 28 * 8 if requested else 0
+    prefixes = sum(prompts) * 28 * 8
+    if lines != ([f"VNNI_GQA pairs={pairs} prompt_pairs={prefixes}"] if requested else []):
+        raise RuntimeError("Unexpected VNNI GQA execution or prompt coverage")
+    return {
+        "vnni_gqa_pairs": pairs,
+        "vnni_gqa_prompt_pairs": prefixes,
+        "vnni_gqa_prompt_lengths": prompts,
+    }
 
 
 def add_attention_args(parser):
@@ -144,6 +172,8 @@ def add_tile_args(parser):
 
 
 def check_tile_args(parser, args):
+    if args.vnni_gqa and not args.paired_gqa:
+        parser.error("--vnni-gqa requires --paired-gqa")
     if args.paired_gqa and args.kv != "f16":
         parser.error("--paired-gqa requires --kv f16")
     if args.amx_prefill_attn and args.kv != "f16":
@@ -211,12 +241,7 @@ def attention_evidence(log, args, engine, intervals, whisper_heads):
     if args.amx_prefill_attn:
         # Derive the causal work from actual unpadded prompt lengths,
         # independently of the hardware counters and the prompt template.
-        prompts = [
-            int(n)
-            for n in re.findall(r"^CPU_RESULT .* prompt=(\d+)$", log, re.MULTILINE)
-        ]
-        if len(prompts) != len(intervals) or min(prompts) <= 0:
-            raise RuntimeError("Missing or invalid prompt lengths")
+        prompts = prompt_lengths(log, len(intervals))
         heads = 28 * 16 * sum(math.ceil(n / args.prefill) for n in prompts)
         rows = 28 * 16 * sum(prompts)
         expected = [
@@ -326,6 +351,7 @@ def parse_run(log, stdout, intervals, args):
         **attention_evidence(log, args, expected_engine, intervals, head_count),
         "head_attn": heads,
         "gqa_pairs": gqa_evidence(log, args.paired_gqa, generated),
+        **compact_evidence(log, args.vnni_gqa, generated, expected),
         "vnni_rows": vnni_evidence(log, args.vnni_decode, generated),
         "mean_active_slots": float(summary[1]) if summary else 0,
         "decode_s": float(summary[2]) / 1000 if summary else 0,
@@ -350,6 +376,7 @@ def worker(lane, groups, total_frames, args, tmp):
         MTD_CPU_PROMPT_LIMIT=str(128 + 14 * args.chunk_sec),
         MTD_STATIC_KV=str(int(args.static_kv)),
         MTD_PAIRED_GQA=str(int(args.paired_gqa)),
+        MTD_VNNI_GQA=str(int(args.vnni_gqa)),
         MTD_VNNI_DECODE=str(int(args.vnni_decode)),
         MTD_PREFILL_CHUNK=str(args.prefill),
         MTD_WHISPER_BWIN=str(args.bwin),
@@ -507,6 +534,7 @@ def transcribe(args):
         "kv": args.kv,
         "static_kv": args.static_kv,
         "paired_gqa": args.paired_gqa,
+        "vnni_gqa": args.vnni_gqa,
         "vnni_decode": args.vnni_decode,
         "group_chunks": args.group_chunks,
         "max_new": args.max_new,

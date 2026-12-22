@@ -321,6 +321,7 @@ esac
                 "2",
                 "--static-kv",
                 "--paired-gqa",
+                "--vnni-gqa",
                 "--vnni-decode",
                 "--simd-gelu",
                 "--amx-prefill-attn",
@@ -337,16 +338,18 @@ esac
                 launch.return_value = SimpleNamespace(
                     stdout=(
                         "GQA_OK cases=24 values=196608 \n"
+                        "VNNI_GQA_OK cases=72 values=589824 \n"
                         "VNNI_OK cases=48 values=32640 \nGELU_OK values=262144 \n"
                         "AMX_CAUSAL_OK engine=simulation cases=12 \nAMX_OK engine=simulation "
                     ),
                     returncode=0,
                 )
                 main()
-            gqa, vnni, gelu, amx, control, attention, both = [
+            gqa, compact, vnni, gelu, amx, control, attention, both = [
                 c.args[0] for c in launch.call_args_list
             ]
             self.assertEqual(Path(gqa[0]).name, "moss-check-gqa")
+            self.assertEqual(compact[1], "--check-vnni-gqa")
             self.assertEqual(Path(vnni[0]).name, "moss-kernel-bench")
             self.assertEqual(vnni[1], "--check-vnni")
             self.assertEqual(gelu[1], "--check-gelu")
@@ -354,6 +357,7 @@ esac
             for command in (control, attention, both):
                 self.assertIn("--static-kv", command)
                 self.assertIn("--paired-gqa", command)
+                self.assertIn("--vnni-gqa", command)
                 self.assertIn("--vnni-decode", command)
                 self.assertIn("--simd-gelu", command)
                 self.assertIn("1x8x16", command)
@@ -378,10 +382,17 @@ esac
             "allowed_cpus": 8,
             "quota_cpus": 8,
             "min_speakers": 2,
+            "max_bad_timestamps": 2,
+            "max_timestamp_overshoot_s": 0.04,
             "max_dropped_segments": 0,
             "max_unmatched_segments": 0,
         }
         self.assertTrue(is_hour_trial(report))
+        self.assertTrue(is_hour_trial(dict(report, max_timestamp_overshoot_s=0.25)))
+        legacy = dict(report, max_bad_timestamps=0)
+        del legacy["max_timestamp_overshoot_s"]
+        self.assertTrue(is_hour_trial(legacy))
+        self.assertFalse(is_hour_trial(dict(legacy, max_bad_timestamps=1)))
         for key, value in (
             ("environment", "translation"),
             ("environment", "tile_simulation"),
@@ -391,6 +402,10 @@ esac
             ("full_3600s_with_speakers", False),
             ("target_minutes_per_hour", 16),
             ("max_dropped_segments", 1),
+            ("max_timestamp_overshoot_s", 0.26),
+            ("max_timestamp_overshoot_s", 214.02),
+            ("max_timestamp_overshoot_s", float("nan")),
+            ("max_timestamp_overshoot_s", None),
             ("max_unmatched_segments", 3),
             ("min_speakers", 0),
         ):
@@ -462,6 +477,21 @@ esac
         paired = dict(doc, profile={"paired_gqa": True}, runs=[{"gqa_pairs": 224 * 5}])
         paired_row = dict(row, paired_gqa=True, kv="f16")
         self.assertEqual(audit(paired, paired_row), stats)
+        compressed = dict(
+            input_offsets_s=[0, 10],
+            gqa_pairs=1120,
+            vnni_gqa_pairs=1120,
+            vnni_gqa_prompt_lengths=[120, 20],
+            vnni_gqa_prompt_pairs=31360,
+        )
+        cached = dict(doc, profile={"vnni_gqa": True, "paired_gqa": True}, runs=[compressed])
+        cached_row = dict(paired_row, vnni_gqa=True)
+        self.assertEqual(audit(cached, cached_row), stats)
+        for key in ("vnni_gqa_pairs", "vnni_gqa_prompt_pairs", "vnni_gqa_prompt_lengths"):
+            run = compressed.copy()
+            del run[key]
+            with self.assertRaisesRegex(ValueError, "VNNI GQA"):
+                audit(dict(cached, runs=[run]), cached_row)
         vnni = dict(doc, profile={"vnni_decode": True}, runs=[{"vnni_rows": 565}])
         vnni_row = dict(row, vnni_decode=True)
         self.assertEqual(audit(vnni, vnni_row), stats)
@@ -788,6 +818,7 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
             simd_gelu=False,
             head_attn=False,
             paired_gqa=False,
+            vnni_gqa=False,
             vnni_decode=False,
             chunk_sec=60,
             threads=4,
@@ -814,6 +845,16 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
             parse(log + evidence)
         args.paired_gqa = True
         self.assertEqual(parse(log + evidence)[1]["gqa_pairs"], pairs)
+        trace = log.replace("200ms", "200ms prompt=136").replace("300ms", "300ms prompt=859")
+        trace += evidence + f"VNNI_GQA pairs={pairs} prompt_pairs={995 * 224}\n"
+        with self.assertRaisesRegex(RuntimeError, "VNNI GQA"):
+            parse(trace)
+        args.vnni_gqa = True
+        self.assertEqual(parse(trace)[1]["vnni_gqa_pairs"], pairs)
+        for corrupted in (trace.replace("136", "137"), trace.replace("prompt=136", "")):
+            with self.assertRaises(RuntimeError):
+                parse(corrupted)
+        args.vnni_gqa = False
         for extra in ("", evidence * 2, f"PAIRED_GQA pairs={pairs - 1}\n"):
             with self.assertRaisesRegex(RuntimeError, "paired GQA"):
                 parse(log + extra)
@@ -1081,6 +1122,9 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
         correct = breakdown(ref, [a, b, dict(a, start=1)])
         self.assertEqual(correct["speech_s"], 4)
         self.assertEqual(correct["overlap_s"], 1)
+        self.assertEqual(correct["overlap_speaker_s"], 2)
+        self.assertEqual(correct["hyp_overlap_s"], 1)
+        self.assertEqual(correct["shared_overlap_s"], 1)
         self.assertEqual(correct["der_error_s"], 0)
 
         missing = breakdown(ref, [a])
@@ -1092,6 +1136,11 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
 
         merged = breakdown(ref, [a, dict(b, speaker="S1", end=4)])
         self.assertEqual(merged["local_missed_s"], 0)
+        self.assertEqual(merged["hyp_overlap_s"], 0)
+        self.assertEqual(merged["shared_overlap_s"], 0)
+        shifted = breakdown(ref, [a, dict(b, start=0, end=1.5)])
+        self.assertEqual(shifted["hyp_overlap_s"], 1.5)
+        self.assertEqual(shifted["shared_overlap_s"], 0.5)
         self.assertEqual(merged["missed_s"], 1)
         self.assertEqual(merged["false_alarm_s"], 1)
         self.assertEqual(merged["confusion_s"], 1)

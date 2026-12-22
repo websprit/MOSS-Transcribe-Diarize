@@ -150,11 +150,7 @@ inline void reduce(const Half *v, size_t step, const float *s0, const float *s1,
     }
 }
 
-inline void pair(const float *q, const Half *k, const Half *v, size_t step, int n, float *out,
-                 float *scores) {
-    float *s0 = scores, *s1 = scores + n;
-    logits(q, k, step, n, s0, s1);
-    float inv[2];
+inline void softmax(float *scores, int n, float *inv) {
     for (int h = 0; h < 2; ++h) {
         auto *s = scores + h * n;
         float largest;
@@ -171,6 +167,14 @@ inline void pair(const float *q, const Half *k, const Half *v, size_t step, int 
 #endif
         inv[h] = 1.0f / float(ggml_vec_soft_max_f32(n, s, s, largest));
     }
+}
+
+inline void pair(const float *q, const Half *k, const Half *v, size_t step, int n, float *out,
+                 float *scores) {
+    float *s0 = scores, *s1 = scores + n;
+    logits(q, k, step, n, s0, s1);
+    float inv[2];
+    softmax(scores, n, inv);
     std::fill(out, out + 2 * dim, 0.0f);
     int t = 0;
     for (; t + 4 <= n; t += 4)

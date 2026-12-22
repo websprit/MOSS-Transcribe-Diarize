@@ -2,6 +2,7 @@
 // in double precision on the original per-slot inputs. Empty cache entries
 // contain NaNs so reading past the causal boundary is visible.
 #include "cpu_gqa.hpp"
+#include "cpu_gqa_int8.hpp"
 #include "ggml-cpu.h"
 #include <algorithm>
 #include <chrono>
@@ -34,11 +35,151 @@ struct Trial {
         return std::chrono::duration<double, std::micro>(Clock::now() - start).count() / repeat;
     }
 };
+// Independent scalar quantizer, FP64 softmax and accumulation. Exercise
+// 16-position tails, mixed lengths, slot moves, shorter refills and zeros.
+static int check_vnni_gqa() {
+#ifndef MTD_VNNI_GQA
+    std::fprintf(stderr, "VNNI GQA requires AVX-512 VNNI\n");
+    return 3;
+#else
+    ggml_cpu_init();
+    constexpr int heads = 8, stride = heads * dim;
+    std::mt19937 rng(27516);
+    auto fuzz = [&]() { return (int(rng() % 4095) - 2047) / 1024.f; };
+    auto quant = [](float *x) {
+        float a = 0;
+        for (int i = 0; i < dim; ++i)
+            a = std::max(a, std::abs(x[i]));
+        if (a != 0)
+            for (int i = 0; i < dim; ++i)
+                x[i] = std::nearbyint(x[i] * (127.f / a)) * (a / 127.f);
+    };
+    struct Slot {
+        std::vector<float> k, v;
+        int length;
+    };
+    double worst = 0;
+    int cases = 0;
+    size_t values = 0;
+    auto params = ggml_threadpool_params_default(3);
+    auto *pool = ggml_threadpool_new(&params);
+    for (int slots : {1, 3, 8})
+        for (int n : {1, 15, 16, 31, 64, 513, 1137, 2200}) {
+            int cap = n + 16;
+            auto *ctx = ggml_init({size_t(16 * 1024 * 1024), nullptr, false});
+            auto *key = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, dim, cap * heads);
+            auto *val = ggml_dup_tensor(ctx, key);
+            auto *queries = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, dim, heads * 2, 1, slots);
+            auto *q = ggml_permute(ctx, queries, 0, 2, 1, 3);
+            auto *k = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, dim, heads, slots);
+            auto *v = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, stride, slots);
+            auto *pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, slots);
+            Compact history(1, slots, cap);
+            auto *result = history.attention(ctx, 0, q, k, v, pos);
+            Trial graph(ctx, result, pool, 3);
+            std::vector<Slot> truth(slots);
+            uint64_t written = 0;
+            auto refill = [&](int s, int size) {
+                auto &t = truth[s];
+                t.length = size;
+                auto fill = [&](T *dst, std::vector<float> &data) {
+                    data.resize(size * stride);
+                    auto *out = static_cast<Half *>(dst->data);
+                    std::fill(out, out + cap * stride, ggml_fp32_to_fp16(NAN));
+                    for (int a = 0; a < size; ++a)
+                        for (int h = 0; h < heads; ++h) {
+                            float *row = data.data() + a * stride + h * dim;
+                            for (int j = 0; j < dim; ++j) {
+                                row[j] = h ? fuzz() : 0;
+                                out[(h * cap + a) * dim + j] = ggml_fp32_to_fp16(row[j]);
+                            }
+                            quant(row);
+                        }
+                };
+                fill(key, t.k);
+                fill(val, t.v);
+                history.prefix(0, s, key, val, cap, size);
+                written += size * heads;
+            };
+            for (int s = 0; s < slots; ++s)
+                refill(s, std::max(1, n - 37 * s));
+            for (int iteration = 0; iteration < 3; ++iteration) {
+                if (iteration == 1 && slots > 1) {
+                    history.move(0, slots - 1);
+                    std::swap(truth[0], truth.back());
+                }
+                if (iteration == 2)
+                    refill(slots - 1, 1);
+                for (auto *input : {q, k, v}) {
+                    auto *x = static_cast<float *>(input->data);
+                    for (int i = 0; i < ggml_nelements(input); ++i)
+                        x[i] = i < dim ? 0 : fuzz();
+                }
+                for (int s = 0; s < slots; ++s)
+                    static_cast<int32_t *>(pos->data)[s] = truth[s].length;
+                graph.evaluate(1);
+                for (int s = 0; s < slots; ++s) {
+                    Slot &t = truth[s];
+                    auto append = [&](T *src, std::vector<float> &data) {
+                        auto *in = static_cast<const float *>(src->data) + s * stride;
+                        data.insert(data.end(), in, in + stride);
+                        for (int h = 0; h < heads; ++h)
+                            quant(data.data() + t.length * stride + h * dim);
+                    };
+                    append(k, t.k);
+                    append(v, t.v);
+                    ++t.length;
+                    for (int h = 0; h < 2 * heads; ++h) {
+                        const int at = (s * heads * 2 + h) * dim;
+                        auto *query = static_cast<float *>(q->data) + at;
+                        quant(query);
+                        std::vector<double> scores(t.length);
+                        for (int i = 0; i < t.length; ++i) {
+                            const auto *row = t.k.data() + i * stride + (h / 2) * dim;
+                            double dot = 0;
+                            for (int j = 0; j < dim; ++j)
+                                dot += double(row[j]) * query[j];
+                            scores[i] = dot / std::sqrt(double(dim));
+                        }
+                        double m = *std::max_element(scores.begin(), scores.end()), denom = 0;
+                        double expected[dim]{};
+                        for (int i = 0; i < t.length; ++i) {
+                            double p = std::exp(scores[i] - m);
+                            denom += p;
+                            const auto *row = t.v.data() + i * stride + (h / 2) * dim;
+                            for (int j = 0; j < dim; ++j)
+                                expected[j] += p * row[j];
+                        }
+                        for (int j = 0; j < dim; ++j) {
+                            double delta =
+                                std::abs(expected[j] / denom - static_cast<float *>(result->data)[at + j]);
+                            if (!std::isfinite(delta) || delta > 2.e-5)
+                                return 4;
+                            worst = std::max(worst, delta);
+                            ++values;
+                        }
+                    }
+                }
+                if (history.prefix_count() != written ||
+                    history.count() != uint64_t((iteration + 1) * slots * heads))
+                    return 5;
+                ++cases;
+            }
+            ggml_free(ctx);
+        }
+    ggml_threadpool_free(pool);
+    std::printf("VNNI_GQA_OK cases=%d values=%zu max_abs=%.9g\n", cases, values, worst);
+    return 0;
+#endif
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !std::strcmp(argv[1], "--check-vnni-gqa"))
+        return check_vnni_gqa();
     const bool bench = argc == 4 && !std::strcmp(argv[1], "--bench");
     const bool full = bench || (argc == 2 && !std::strcmp(argv[1], "--full"));
     if (!full && argc != 1) {
-        std::fprintf(stderr, "Usage: moss-check-gqa [--full | --bench THREADS REPEATS]\n");
+        std::fprintf(stderr, "Usage: moss-check-gqa [--full | --check-vnni-gqa | --bench THREADS REPEATS]\n");
         return 2;
     }
     int threads = 2, repeat = 1;
@@ -52,8 +193,7 @@ int main(int argc, char **argv) {
         if (*end || n < 1 || n > 1000)
             return 2;
         repeat = int(n);
-        std::puts(
-            "threads,slots,max_length,ggml_us,paired_us,ratio,paired_max_abs,ggml_max_abs,mean_abs_diff");
+        std::puts("threads,slots,max_length,ggml_us,paired_us,ratio,paired_max_abs,ggml_max_abs,mean_abs_diff");
     }
     ggml_cpu_init();
     auto param = ggml_threadpool_params_default(threads);
@@ -92,8 +232,8 @@ int main(int argc, char **argv) {
                 for (int b = 0; b < slots; b++)
                     for (int t = 0; t < cap; t++)
                         for (int j = 0; j < heads * dim; j++)
-                            *x++ = ggml_fp32_to_fp16(t <= p[b] ? fuzz()
-                                                               : std::numeric_limits<float>::quiet_NaN());
+                            *x++ =
+                                ggml_fp32_to_fp16(t <= p[b] ? fuzz() : std::numeric_limits<float>::quiet_NaN());
                 return ggml_view_4d(ctx, data, dim, span, heads, slots, heads * dim * sizeof(Half),
                                     dim * sizeof(Half), cap * heads * dim * sizeof(Half), 0);
             };

@@ -13,6 +13,9 @@ from run import add_attention_args, add_decode_args, positive
 from sweep import parse_config
 
 HERE = Path(__file__).resolve().parent
+# Allow a small correction at a window boundary, but don't credit a fast
+# run that turned an impossible timestamp into a long, clipped utterance.
+MAX_TIMESTAMP_OVERSHOOT_S = 0.25
 FORMATS = ("off", "int8", "int8g", "bf16")
 MODES = ["baseline", "attn-only"] + [
     "-".join(pair)
@@ -39,6 +42,12 @@ def flags(mode, simulate):
 
 def is_hour_trial(result):
     """Eligibility for the *timing* check only. Speech quality needs its own review."""
+    overshoot = result.get("max_timestamp_overshoot_s")
+    timestamps_ok = (
+        0 <= overshoot <= MAX_TIMESTAMP_OVERSHOOT_S
+        if overshoot is not None
+        else result.get("max_bad_timestamps") == 0
+    )
     return (
         result["environment"] == "x86_8_logical"
         and result["target_minutes_per_hour"] == 15
@@ -46,6 +55,7 @@ def is_hour_trial(result):
         and result["allowed_cpus"] == 8
         and (result["quota_cpus"] is None or result["quota_cpus"] >= 8)
         and result["min_speakers"] > 0
+        and timestamps_ok
         and result["max_dropped_segments"] == 0
         and result["max_unmatched_segments"] == 0
     )
@@ -94,6 +104,13 @@ def run(args, binary, model, backend):
 
     if args.paired_gqa:
         verify("moss-check-gqa", "--full", "Paired GQA", "GQA_OK cases=24 values=196608 ")
+    if args.vnni_gqa:
+        verify(
+            "moss-check-gqa",
+            "--check-vnni-gqa",
+            "VNNI GQA",
+            "VNNI_GQA_OK cases=72 values=589824 ",
+        )
     if args.vnni_decode:
         verify(
             "moss-kernel-bench", "--check-vnni", "VNNI", "VNNI_OK cases=48 values=32640 "
@@ -150,6 +167,8 @@ def run(args, binary, model, backend):
         command.append("--static-kv")
     if args.paired_gqa:
         command.append("--paired-gqa")
+    if args.vnni_gqa:
+        command.append("--vnni-gqa")
     if args.vnni_decode:
         command.append("--vnni-decode")
     if args.simd_gelu:
@@ -250,6 +269,8 @@ def main(bundle=None):
     )
     parser.add_argument("--no-pin", action="store_true")
     args = parser.parse_args()
+    if args.vnni_gqa and not args.paired_gqa:
+        parser.error("--vnni-gqa requires --paired-gqa")
     if args.paired_gqa and args.kv != "f16":
         parser.error("--paired-gqa requires --kv f16")
     if args.amx_prefill_attn and args.kv != "f16":

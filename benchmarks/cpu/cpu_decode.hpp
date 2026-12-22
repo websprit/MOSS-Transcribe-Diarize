@@ -1,6 +1,7 @@
 #pragma once
 #include "cpu_weights.hpp"
 #include "cpu_gqa.hpp"
+#include "cpu_gqa_int8.hpp"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -23,7 +24,7 @@ class Cache {
 
   public:
     const ggml_type type;
-    const int capacity, splits;  // splits is the number of independent time series per slot
+    const int capacity, splits; // splits is the number of independent time series per slot
     Cache(const mt::Config &c, ggml_type type, int length, int slots, bool by_head,
           const Cache *previous = nullptr)
         : ctx(mt::make_ctx(256 * 1024, true)), type(type), capacity(length),
@@ -39,8 +40,7 @@ class Cache {
             require(previous->capacity < capacity, "cannot shrink live cache");
             for (size_t i = 0; i < data.size(); ++i)
                 for (int j = 0; j < slots * splits; ++j)
-                    copy(data[i], j * capacity, previous->data[i], j * previous->capacity,
-                         previous->capacity);
+                    copy(data[i], j * capacity, previous->data[i], j * previous->capacity, previous->capacity);
         }
     }
     Tensor *tensor(int i) const { return data.at(i); }
@@ -112,14 +112,14 @@ class Graph {
   public:
     const int rows, span;
     Graph(Weights &w, Cache &cache, ggml_gallocr_t alloc, int rows, int span, bool prompt, int first = 0,
-          bool output = true, gqa::Counter *pairs = nullptr)
+          bool output = true, gqa::Counter *pairs = nullptr, gqa::Compact *compact = nullptr)
         : stride(cache.capacity), splits(cache.splits), begin(first), rows(rows), span(span) {
         const auto &c = w.cfg;
         const int d = c.text_head_dim, heads = c.text_heads, kv = c.text_kv_heads, hidden = c.text_hidden;
         const int batch = prompt ? 1 : rows, length = prompt ? rows : 1;
         input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden, rows);
         pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, rows);
-        indices = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, rows * splits);
+        indices = compact ? nullptr : ggml_new_tensor_1d(ctx, GGML_TYPE_I64, rows * splits);
         const bool tiled = prompt && w.tiled_prompt();
         mask = (pairs || tiled) ? nullptr : ggml_new_tensor_4d(ctx, GGML_TYPE_F16, span, length, 1, batch);
         for (auto *t : {input, pos, indices, mask})
@@ -151,12 +151,18 @@ class Graph {
                 return ggml_view_4d(ctx, target, d, span, kv, batch, target->nb[1], head_bytes, slot_bytes,
                                     size_t(first) * slot_bytes);
             };
-            auto *k = store(cache.tensor(i * 2), rotate(slice(heads, kv), kv, "attn_k_norm.weight"));
-            auto *v = store(cache.tensor(i * 2 + 1), slice(heads + kv, kv));
+            auto *k = rotate(slice(heads, kv), kv, "attn_k_norm.weight");
+            auto *v = slice(heads + kv, kv);
+            if (!compact) {
+                k = store(cache.tensor(i * 2), k);
+                v = store(cache.tensor(i * 2 + 1), v);
+            }
             auto *q = rotate(slice(0, heads), heads, "attn_q_norm.weight");
             q = ggml_permute(ctx, ggml_reshape_4d(ctx, q, d, heads, length, batch), 0, 2, 1, 3);
             Tensor *mix;
-            if (pairs) {
+            if (compact) {
+                mix = compact->attention(ctx, i, q, k, v, pos);
+            } else if (pairs) {
                 mix = gqa::attention(ctx, q, k, v, pos, pairs);
 #ifdef MTD_AMX_AVAILABLE
             } else if (tiled) {
@@ -173,8 +179,8 @@ class Graph {
         if (output) {
             if (prompt)
                 x = ggml_view_2d(ctx, x, hidden, 1, x->nb[1], (rows - 1) * x->nb[1]);
-            auto *scores = w.text(ctx, w.mat("token_embd.weight"), norm(x, "qwen3.output_norm.weight"),
-                                  prompt, true);
+            auto *scores =
+                w.text(ctx, w.mat("token_embd.weight"), norm(x, "qwen3.output_norm.weight"), prompt, true);
             prediction = ggml_custom_4d(ctx, GGML_TYPE_I32, scores->ne[1], 1, 1, 1, &scores, 1, greedy,
                                         GGML_N_TASKS_MAX, nullptr);
             ggml_set_output(prediction);
@@ -186,7 +192,7 @@ class Graph {
     float *embeddings() { return static_cast<float *>(input->data); }
     const int32_t *run(const int *offsets, bool prompt) {
         auto *positions = static_cast<int32_t *>(pos->data);
-        auto *destinations = static_cast<int64_t *>(indices->data);
+        auto *destinations = indices ? static_cast<int64_t *>(indices->data) : nullptr;
         auto *mask_data = mask ? static_cast<ggml_fp16_t *>(mask->data) : nullptr;
         auto blocked = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
         for (int i = 0; i < rows; i++) {
@@ -194,8 +200,9 @@ class Graph {
             int at = offsets[slot] + (prompt ? i : 0);
             positions[i] = at;
             // A source row holds all heads for one token, in head order.
-            for (int h = 0; h < splits; ++h)
-                destinations[i * splits + h] = int64_t(slot * splits + h) * stride + at;
+            if (destinations)
+                for (int h = 0; h < splits; ++h)
+                    destinations[i * splits + h] = int64_t(slot * splits + h) * stride + at;
             if (!mask_data)
                 continue;
             auto *row = mask_data + size_t(i) * span;
@@ -214,6 +221,7 @@ class Decoder {
     int block = option("MTD_PREFILL_CHUNK", 512);
     const bool paired = option("MTD_PAIRED_GQA");
     gqa::Counter pairs{0};
+    std::unique_ptr<gqa::Compact> compact;
     ggml_type type;
     std::vector<int> offsets;
     std::unique_ptr<Cache> cache;
@@ -230,7 +238,7 @@ class Decoder {
             int wanted = cache ? cache->capacity * 2 : 1024;
             int growth = std::max(round_up(span, 256), wanted);
             int capacity = std::min(round_up(limit, 256), growth);
-            cache = std::make_unique<Cache>(c, type, capacity, slots, paired, cache.get());
+            cache = std::make_unique<Cache>(c, type, capacity, compact ? 1 : slots, paired, cache.get());
         }
         return span;
     }
@@ -245,6 +253,10 @@ class Decoder {
                 "unexpected Qwen3 dimensions");
         require(block > 0 && block <= 16384, "invalid prefill block size");
         require(!paired || type == GGML_TYPE_F16, "paired GQA requires F16 KV");
+        if (option("MTD_VNNI_GQA")) {
+            require(paired, "VNNI GQA requires paired GQA");
+            compact = std::make_unique<gqa::Compact>(c.text_layers, slots, limit);
+        }
         require(!w.tiled_prompt() || type == GGML_TYPE_F16, "AMX prefill attention requires F16 KV");
         require(vocab->type == GGML_TYPE_F32 || (traits && traits->to_float), "cannot unpack vocabulary");
         if (option("MTD_STATIC_KV"))
@@ -258,32 +270,43 @@ class Decoder {
         for (int start = 0; start < n; start += block) {
             int count = std::min(n - start, block);
             int end = start + count;
-            Graph part(w, *cache, prefill_mem.get(), count, round_up(end, 64), true, slot, end == n);
+            Graph part(w, *cache, prefill_mem.get(), count, round_up(end, 64), true, compact ? 0 : slot,
+                       end == n);
             std::memcpy(part.embeddings(), prompt.data() + size_t(start) * c.text_hidden,
                         sizeof(float) * count * c.text_hidden);
-            auto *predicted = part.run(offsets.data(), true);
+            auto *predicted = part.run(compact ? &offsets[slot] : offsets.data(), true);
             offsets[slot] = end;
-            if (predicted)
+            if (predicted) {
+                if (compact)
+                    for (int i = 0; i < c.text_layers; ++i)
+                        compact->prefix(i, slot, cache->tensor(i * 2), cache->tensor(i * 2 + 1),
+                                        cache->capacity, n);
                 return *predicted;
+            }
         }
         throw std::runtime_error("missing prompt output");
     }
     void move(int into, int from) {
-        cache->move(into, from, offsets[from]);
+        if (compact)
+            compact->move(into, from);
+        else
+            cache->move(into, from, offsets[from]);
         offsets[into] = offsets[from];
     }
     // Replace one token per active slot with its greedy successor.
     void advance(std::vector<int32_t> &tokens) {
         int active = int(tokens.size());
         require(active > 0 && active <= slots, "invalid batch");
-        int span = reserve(*std::max_element(offsets.begin(), offsets.begin() + active) + 1);
+        int length = *std::max_element(offsets.begin(), offsets.begin() + active) + 1;
+        require(length <= limit, "KV limit exceeded");
+        int span = compact ? limit : reserve(length);
         // Position-bounded paired queries do not need to rebuild a mask
         // or the graph each time the longest slot crosses a 64-token boundary.
-        if (paired)
+        if (paired && !compact)
             span = cache->capacity;
         if (!step || step->rows != active || step->span != span)
             step = std::make_unique<Graph>(w, *cache, decode_mem.get(), active, span, false, 0, true,
-                                           paired ? &pairs : nullptr);
+                                           paired ? &pairs : nullptr, compact.get());
         for (int j = 0; j < active; ++j) {
             require(tokens[j] >= 0 && tokens[j] < c.text_vocab, "unexpected token id");
             const auto *raw = static_cast<const uint8_t *>(vocab->data) + tokens[j] * vocab->nb[1];
@@ -300,8 +323,13 @@ class Decoder {
         }
     }
     void report_gqa() const {
+        if (compact)
+            std::fprintf(stderr, "VNNI_GQA pairs=%llu prompt_pairs=%llu\n",
+                         static_cast<unsigned long long>(compact->count()),
+                         static_cast<unsigned long long>(compact->prefix_count()));
         if (paired)
-            std::fprintf(stderr, "PAIRED_GQA pairs=%llu\n", static_cast<unsigned long long>(pairs.load()));
+            std::fprintf(stderr, "PAIRED_GQA pairs=%llu\n",
+                         static_cast<unsigned long long>(compact ? compact->count() : pairs.load()));
     }
 };
 } // namespace moss_cpu

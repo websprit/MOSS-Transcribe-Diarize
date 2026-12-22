@@ -105,7 +105,7 @@ def main(argv):
   kernel [threads] [repeats] --amx-prefill bf16
   check-int8
   check-amx [--full]
-  check-gqa [--full | --bench THREADS REPEATS]
+  check-gqa [--full | --check-vnni-gqa | --bench THREADS REPEATS]
   check-vnni
   check-gelu
   compare input.wav /work/test [--mode baseline --mode int8-bf16]
@@ -119,6 +119,7 @@ Use --amx-encoder int8 --amx-prefill bf16 to target only the two large matrix st
 Use --int8-encoder to test W7A8 projections with the supplied mixed model.
 Use --head-attn to test attention with one packed buffer per active head.
 Use --paired-gqa to share F16 K/V reads between decoder query pairs.
+Add --vnni-gqa to pack the F16 prompt for INT8 decode attention.
 Use --vnni-decode to accelerate Q4_0 decode on AVX-512 VNNI CPUs.
 Use --simd-gelu for AVX-512 Whisper bias and activation.
 Use --amx-prefill-attn for causal prompt attention with F16 K/V.
@@ -183,6 +184,8 @@ MOSS_ISA=auto|avx2|avx512|amx chooses the executable. No external requests.""")
             raise SystemExit(str(error)) from error
     if (action == "check-vnni" or options(args, "--vnni-decode")) and isa == "avx2":
         raise SystemExit("VNNI decode requires the AVX-512 or AMX binary")
+    if (options(args, "--vnni-gqa") or "--check-vnni-gqa" in args) and isa == "avx2":
+        raise SystemExit("VNNI GQA requires the AVX-512 or AMX binary")
     if (action == "check-gelu" or options(args, "--simd-gelu")) and isa == "avx2":
         raise SystemExit("SIMD GELU requires the AVX-512 or AMX binary")
     print(f"Linux amd64 executable: {isa}", file=sys.stderr)

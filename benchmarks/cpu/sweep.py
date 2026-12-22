@@ -122,6 +122,8 @@ def commands(args, groups):
             argv.append("--static-kv")
         if args.paired_gqa:
             argv.append("--paired-gqa")
+        if args.vnni_gqa:
+            argv.append("--vnni-gqa")
         if args.vnni_decode:
             argv.append("--vnni-decode")
         if args.cam:
@@ -336,6 +338,7 @@ def main():
                 "amx_prefill_attn": args.amx_prefill_attn,
                 "simd_gelu": args.simd_gelu,
                 "paired_gqa": args.paired_gqa,
+                "vnni_gqa": args.vnni_gqa,
                 "vnni_decode": args.vnni_decode,
                 "group_chunks": args.group_chunks,
                 "simulate_amx": args.simulate_amx,

@@ -57,6 +57,16 @@ python "$BENCH/benchmark.py" "$WORK" meeting.wav "$WORK/vnni" \
 
 基准程序启用该选项时先执行数值自检。以独立反量化的双精度点积为参考，覆盖三种输入宽度、1 至 16 行、非均匀线程分区及零输入。非 AVX-512 VNNI 构建会明确拒绝此项。其余配置默认保持原计算方式。
 
+### 解码用 INT8 KV 缓存（实验选项）
+
+`--vnni-gqa` 配合 `--paired-gqa --kv f16` 使用。每个进程用一个 F16 临时槽做预填充，然后将有效前缀压入各解码槽。解码时在整数点积前量化查询和键，按每个头、每个位置分别缩放。值向量从 INT8 解包，softmax 和加权求和保留 FP32。每头每位置的有效载荷从 512 字节降至 268 字节，另有临时槽、尾块填充和预留容量。它与 `--vnni-decode` 独立，后者只加速线性投影。
+
+```bash
+"$WORK/build/moss-check-gqa" --check-vnni-gqa
+```
+
+自检用独立的量化实现和双精度参考核对多槽换位、重填和不整块的尾部。每次推理另核对前缀长度及逐层头数。该检查保证量化路径按设计执行。INT8 会改变生成内容，个别窗口可能出现严重时间越界。用相同输入对比 F16 解码，检查原始时间、识别和说话人错误后再选择。默认关闭。
+
 ### 编码器激活和预填充注意力
 
 - `--simd-gelu` 在 Whisper 的 24 层前馈网络内融合第一层偏置和 GELU。AVX-512 内核按半个单位分区计算七阶多项式，卷积层保持原实现。先用 `"$WORK/build/moss-kernel-bench" --check-gelu` 逐项核对 262,144 个样本和双精度参考。启用时也会影响 `baseline`。
@@ -126,6 +136,7 @@ python "$BENCH/run.py" meeting.wav --cli "$CLI" --model "$MODEL" \
 - `--cam-workers` 控制同时提取声纹的窗口数，源码默认 1。`--cam-threads` 为 ONNX 会话内部并行度，源码默认 2。镜像默认 `--cam-workers 8 --cam-threads 1`。声纹阶段在 ASR 结束后运行。使用 `--static-kv` 可以提前预留单个槽位的 KV 上限，适用于频繁扩容的密集语音。
 - `--schedule contiguous` 将原始音频分成若干连续区间，再按相同规则分窗。`--schedule interleave` 将各窗按原时间依次轮流交给进程。在聚类之前还原每一窗的绝对时间和全场次序。交替分配可能改善负载平衡，也可能导致每批最后一个槽位等待更久。编码器每次仍以 30 秒为单位处理。
 - `empty_chunks`、`bad_timestamps`、`dropped_segments`、`unmatched_segments` 是复核提示。越界时间裁到窗口内，无效区间被丢弃。原始时间和原文在 `timestamp_anomalies`，可据此复查。极短发言提取不到声纹时暂归 S01 并计入未匹配数。空输出可能来自静音，也可能是推理失败。请同时看最后一句和质量指标。
+- `hour_within_900s` 额外检查裁剪前的时间戳。任一轮有丢弃、未匹配或越界超过 0.25 秒，整组留空。旧结果记录了异常但缺少原始时间时也留空。0.25 秒是基准的筛查容差，允许窗口边缘的小幅偏移，不代表时间戳精度或识别质量合格。
 - `elapsed_s` 从 WAV 检查前到合并完毕，包含进程启动、模型加载、切段及声纹，不包含外部格式转换、写最终 JSON 和参考标注评分。`peak_single_child_mib` 为最大单个子进程峰值，不能当成并发总内存。多进程的 `sum_*_s` 是进程时间合计，不可直接与墙钟时间相加。
 
 ## 3. 在候选服务器上找出最快配置
@@ -214,6 +225,7 @@ done
 - `full` 保留原评分口径，包含插入、删除、替换次数和 DER 的漏检、误检、混淆秒数。重叠语音计入，边界容差为零。
 - S01 的 `[laughs]`、`[noise]`、`[inaudible 时间]` 会被普通分词器拆成字词或数字。`lexical` 额外对两侧剔除这些事件字符串后计分，保留同段可辨认的词。DER 仍以原始发言时段为准。
 - `lexical_deletions` 把同一次最小编辑距离对齐中的漏词按参考发言归组。短发言指不超过 1 秒。重叠组指该段与别的说话人有交集。没有单词级时间戳，因此交集之外的词也会计入该组。时长和重叠是两种分组方式，各组比例不能相加。
+- `overlap_s` 和 `hyp_overlap_s` 分别统计标注和输出中同时有至少两位不同说话人的时长，`shared_overlap_s` 是两者时间上的交集。交集除以标注重叠时长可估计重叠检测的召回率，不要求身份正确。`overlap_speaker_s` 和 `local_missed_during_overlap_s` 则按人秒累计。
 - 若标注结束早于音频，另报 `annotated`。它排除整段都在标注末端之后的预测，对横跨末端的段只裁时间、保留该段文字。报告列出两类段数。原始转写和基准计时不变。
 
 连续中文压力测试使用 [LongAudioSpan 的三条长录音](https://huggingface.co/datasets/holvan/LongAudioSpan/blob/4c9956be3e4fb99e9050b7f09d059786cc789916/metadata/media/native/L.jsonl)。请遵守[研究评测用途和音频限制](https://huggingface.co/datasets/holvan/LongAudioSpan#license-and-data-use)。本包不分发这些录音或转写。已有获准使用的原始文件时，在仓库根目录指定解出的原始 FLAC 目录，按整秒偏移截取。校验值见[003](results/m3-zh-hour.json)和[054、055](results/m3-zh-multi.json)。

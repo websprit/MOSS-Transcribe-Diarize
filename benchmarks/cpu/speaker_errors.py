@@ -41,13 +41,19 @@ def breakdown(ref, hyp):
         interval(s, linked, s["speaker"])
 
     prev = missed = false_alarm = local_missed = overlap = overlap_missed = 0.0
+    hyp_overlap = shared_overlap = overlap_speech = 0.0
     for time, changes in sorted(events.items()):
         dt = time - prev
         deficit = dt * max(0, len(target) - len(local))
         local_missed += deficit
         if len(target) > 1:
             overlap += dt
+            overlap_speech += len(target) * dt
             overlap_missed += deficit
+        if len(linked) > 1:
+            hyp_overlap += dt
+            if len(target) > 1:
+                shared_overlap += dt
         missed += dt * max(0, len(target) - len(linked))
         false_alarm += dt * max(0, len(linked) - len(target))
         for speakers, key, change in changes:
@@ -63,6 +69,9 @@ def breakdown(ref, hyp):
     result = {
         "speech_s": seconds,
         "overlap_s": overlap,
+        "overlap_speaker_s": overlap_speech,
+        "hyp_overlap_s": hyp_overlap,
+        "shared_overlap_s": shared_overlap,
         "local_missed_s": local_missed,
         "local_missed_during_overlap_s": overlap_missed,
         "missed_s": missed,

@@ -62,6 +62,25 @@ def audit(meeting, measurement):
     ):
         raise ValueError("Inconsistent VNNI decode execution")
     profile, runs = meeting.get("profile", {}), meeting.get("runs", [])
+    compact = bool(measurement.get("vnni_gqa"))
+    if (
+        compact != bool(profile.get("vnni_gqa"))
+        or (compact and not paired)
+        or sum(len(r.get("vnni_gqa_prompt_lengths", [])) for r in runs)
+        != (len(windows) if compact else 0)
+    ):
+        raise ValueError("Inconsistent VNNI GQA configuration")
+    for run in runs:
+        prompts = run.get("vnni_gqa_prompt_lengths", [])
+        if (
+            any(type(n) is not int or n <= 0 for n in prompts)
+            or (compact and len(prompts) != len(run["input_offsets_s"]))
+            or run.get("vnni_gqa_pairs", 0) != (run["gqa_pairs"] if compact else 0)
+            or run.get("vnni_gqa_prompt_pairs", 0) != sum(prompts) * 28 * 8
+            or (compact and measurement.get("amx_prefill_attn")
+                and prompts != run.get("amx_prefill_prompt_lengths"))
+        ):
+            raise ValueError("Inconsistent VNNI GQA execution")
     gelu = bool(measurement.get("simd_gelu"))
     frames = sum(math.ceil(w["duration"] / 30) for w in windows) * 1500
     if (
@@ -203,6 +222,7 @@ def review(folder, number):
             "kv",
             "static_kv",
             "paired_gqa",
+            "vnni_gqa",
             "vnni_decode",
             "group_chunks",
             "int8_encoder",
@@ -272,6 +292,13 @@ def review(folder, number):
             result["max_" + key.removeprefix("max_")] = max(
                 (r[key] for r in rows if r.get(key) is not None), default=None
             )
+        # A recent trial with diagnostics cannot vouch for an older repeat
+        # that clipped segments without preserving their original timestamps.
+        if any(
+            r.get("bad_timestamps") != 0 and r["timestamp_overshoot_s"] is None
+            for r in rows
+        ):
+            result["max_timestamp_overshoot_s"] = None
         for key in (
             "encode_s",
             "prefill_s",
