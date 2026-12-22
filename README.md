@@ -27,7 +27,7 @@ MOSS-Transcribe-Diarize 0.9B supports 50+ languages.
 
 **Start here:** [Run locally](#quickstart) · [Subtitle Web app](#subtitle-web-app) · [0.9B model weights](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) · [Evaluation](#evaluation) · [Fine-tuning guide](FINETUNING.md)
 
-[Experimental Intel AMX CPU runner](benchmarks/cpu/README.md) · [Implementation and validation](docs/amx.md) · [Linux and Docker benchmarks](benchmarks/cpu/linux.md). Native 8-vCPU performance is still unverified.
+[Experimental Intel AMX CPU runner](benchmarks/cpu/README.md) · [Implementation and validation](docs/amx.md) · [Linux and Docker benchmarks](benchmarks/cpu/linux.md). [Native Xeon measurements](docs/amx.md#xeon-单线程实测) cover single-threaded kernels.
 
 ## News
 

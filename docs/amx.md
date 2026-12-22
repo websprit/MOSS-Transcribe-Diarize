@@ -1,14 +1,44 @@
 # Intel AMX 能把一小时会议压到 15 分钟吗
 
-**可以在 AMX 真机上直接测了，速度目标仍待实测。** 本分支面向云厂商标称的 8 vCPU、32 GB，要求处理单条 3,600 秒会议的墙钟不超过 900 秒，包含加载模型、切窗、转写、声纹、说话人合并和 JSON 写入。上传、从其他格式转码、安装和参考标注评分单列。
+**Xeon 原生 AMX 已通过指令自检，单线程算子数据见下表。** 本分支面向云厂商标称的 8 vCPU、32 GB，要求处理单条 3,600 秒会议的墙钟不超过 900 秒，包含加载模型、切窗、转写、声纹、说话人合并和 JSON 写入。上传、从其他格式转码、安装和参考标注评分单列。
 
 [源码快速开始](../benchmarks/cpu/README.md) · [离线包](../benchmarks/cpu/linux.md) · [AMX 指令模拟](../benchmarks/cpu/emulation/README.md) · [云实例对照](cpu-cloud.md) · [前期实验](cpu-performance.md)
+
+## Xeon 单线程实测
+
+在 Intel Xeon 6975P-C 的 Linux x86-64 KVM 来宾中，系统可见 4 核 8 线程。2026-12-22 的[原生自检](../benchmarks/cpu/results/amx-check.json)报告 `engine=hardware permission=ok`，135 组投影和 6 组注意力共核对 230,336 个标量，最大绝对差为 0。
+
+以下为[合成计算图](../benchmarks/cpu/kernel.cpp)在同一逻辑 CPU 上预热 1 次、计时 5 次的中位数。每个配置都在计时前完成权重打包。Whisper 测一个 1,500 帧、宽度 1,024 的编码层，Qwen3 测一个 1,024 × 6,144 的 gate/up 投影。
+
+| 合成负载 | 同轮基线 | AMX 路径 | 中位耗时比 | 相对 L2 |
+|---|---:|---:|---:|---:|
+| Whisper 一层，1,500 帧，INT8 投影 | Q8_0，650.492 ms | 276.121 ms | 2.36× | 0.009612 |
+| 同层，INT8 投影加 BF16 注意力 | Q8_0，650.492 ms | 78.764 ms | 8.26× | 0.009613 |
+| Qwen3 gate/up，64 行 | 重排 Q4_0，5.72365 ms | 0.44727 ms | 12.80× | 0.011945 |
+| Qwen3 gate/up，256 行 | 重排 Q4_0，22.58287 ms | 1.41945 ms | 15.91× | 0.011888 |
+| Qwen3 gate/up，512 行 | 重排 Q4_0，45.41277 ms | 2.56242 ms | 17.72× | 0.011888 |
+
+预填充耗时比按“重排 Q4_0 耗时 ÷ AMX 耗时”计算。预填充相对误差由程序按同批普通 Q4_0 输出计算。自检比较的是相同数值规则下的实现，微基准比较的是不同精度的计算路径，所以自检零差值和表中的非零误差可以同时成立。
+
+在 INT8 投影基础上加 BF16 注意力，编码层耗时下降 71.5%。单层数据无法预测整场转写时间。生成每个 token 时还要读取语言模型权重与 KV 缓存，并计算整个词表的得分。
+
+[编码层 CSV](../benchmarks/cpu/results/xeon-amx-encoder.csv) · [预填充 CSV](../benchmarks/cpu/results/xeon-amx-prefill.csv) · [编译与计数](../benchmarks/cpu/results/amx-check.json)
+
+自检和预填充使用 `1e38426`。该版的合成编码层只在预热前初始化三个输入，ggml 可在最后一次读取后复用其存储，导致首轮测试的相对 L2 大于 10²⁷。上表只收录在每次计时前重新写入 `scale`、`bias` 和 `bias_up` 的复测。后续 [1fb9bea](https://github.com/websprit/MOSS-Transcribe-Diarize/commit/1fb9bea) 已包含等效修复，还会核对预热和最后一轮的输出。实际转写的偏置来自模型权重。
+
+复测时在 AMX 构建目录中执行下列命令。按当前进程允许的 CPU 列表调整核号。
+
+```bash
+nice -n 19 taskset -c 3 ./moss-check-amx --full
+nice -n 19 taskset -c 3 ./moss-kernel-bench 1 5 encoder int8 tile-attn
+nice -n 19 taskset -c 3 ./moss-kernel-bench 1 5 int8
+```
 
 ## 先测哪台
 
 优先使用 AWS `m8i.2xlarge`，备选 `m7i.2xlarge`。两者都是 32 GiB、8 vCPU，默认各 4 个物理核，每核 2 个线程。CPU 分别为 Granite Rapids 和 Sapphire Rapids。核对 [EC2 实例规格](https://docs.aws.amazon.com/ec2/latest/instancetypes/gp.html)、[CPU 选项](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/cpu-options-supported-instances-values.html)和 [AMX 特性](https://aws.amazon.com/ec2/instance-types/general-purpose/)。其他云上先查来宾指令和内核权限，再决定是否保留实例。
 
-AMX 适合多个输入行共用一块权重的矩阵乘法。它对连续解码每一步的帮助取决于批大小、内存带宽和 KV 长度。云上的 AMD 8 核 × 1 线程仍是有价值的对照。相同的输入数据、误差口径和完整墙钟才能判断最快或最省钱的机器。现有云测试用的是老款共享 EPYC，无法回答哪台新实例最快。
+AMX 适合多个输入行共用一块权重的矩阵乘法。它对连续解码每一步的帮助取决于批大小、内存带宽和 KV 长度。云上的 AMD 8 核 × 1 线程仍是有价值的对照。相同的输入数据、误差口径和完整墙钟才能判断最快或最省钱的机器。早期云测试用的是老款共享 EPYC，无法回答哪台新实例最快。
 
 ### 付费开机后先做一次小检查
 
@@ -92,7 +122,7 @@ F16 KV 每个活跃 token 占 28 层 × 2 份 × 8 个 KV 头 × 128 维 × 2 �
 
 ## 验证边界
 
-[指令测试](../benchmarks/cpu/test_amx.cpp)以未打包密集输入直接计算参考值。软件 tile 仿真和 Bochs 内的 Linux x86-64 编译程序分别通过 135 组投影检查和 6 组注意力检查，核对了 204,480 和 25,856 个标量，最大绝对差均为 0。长序列按行抽查，另检查有限值与尾部越界。模拟器补丁、配置和局限见[复现步骤](../benchmarks/cpu/emulation/README.md)。不能用模拟器时钟声称原生加速比。
+[指令测试](../benchmarks/cpu/test_amx.cpp)以未打包密集输入直接计算参考值。软件 tile 仿真、Bochs 内的 Linux x86-64 程序和原生 Xeon 都通过 135 组投影检查和 6 组注意力检查，核对了 204,480 和 25,856 个标量，最大绝对差均为 0。长序列按行抽查，另检查有限值与尾部越界。模拟器补丁、配置和局限见[复现步骤](../benchmarks/cpu/emulation/README.md)。不能用模拟器时钟声称原生加速比。
 
 [每种格式的质量记录](../benchmarks/cpu/results/amx-quality.csv)使用 AISHELL-4 的 `L_R003S01C02` 首声道前 600 秒、60 秒无重叠窗口和同一声纹模型。评分含重叠语音，DER 不使用边界容差。仿真只替换指定的矩阵或注意力运算，其他算子仍由宿主 CPU 执行。不同主机使用的 ggml 路径、浮点舍入和贪心输出可能不同。单条样本上的误差不能保证真实会议的质量。
 

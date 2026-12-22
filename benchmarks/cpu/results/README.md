@@ -13,7 +13,8 @@
 - [端到端功能验证](amx-integration.json)包括 10 个用例、Linux amd64 与 macOS arm64 转换得到的相同权重校验值、三个 Linux 推理程序、离线镜像恢复和 Kubernetes 检查。`other_platform` 是 M3 Max 原生 CPU，`tile_simulation` 为同宿主机的 AMX 软件仿真，`translation` 为 OrbStack 的 Linux amd64 AVX2。转译 600 秒和 3,600 秒的任务在前一镜像上启动，CLI 与当时的归档逐字节一致，镜像 ID 分开记录。这组结果来自加入成对查询之前的版本。
 - [每槽缓存和并行度](m3-public-hour.csv)是在 M3 Max 原生 CPU 上对同一小时 L_ZH_055 轮换三种配置的九次完整运行，使用 `bbd489c` 版、动态 CAM++ 和默认 ggml 解码。`total_steps` 是两个进程的解码步数之和，`mean_active` 按步数加权。详见[运行条件](../../../docs/amx.md)。
 - [成对查询验证](paired-gqa.json)记录 `c3a9992` 的 CPU 自检、镜像校验值、恢复测试及 m0 前十分钟的端到端比较。仿真仅记录质量和调用量。[单层注意力计时](paired-kernel.csv)来自 `moss-check-gqa --bench 1 9`（EPYC 7551）和 `--bench 4 9`（M3 Max）。`ratio` 为 ggml 耗时除以成对查询耗时。两个 `max_abs` 均相对 FP64 参考，`mean_abs_diff` 是两条路径相互比较。
-- [指令验证](amx-check.json)区分软件模拟与 Bochs 运行的 x86-64 Linux 指令。未在原生 Xeon 上运行。重现方式见[模拟器说明](../emulation/README.md)。
+- [指令验证](amx-check.json)区分软件 tile 仿真、Bochs 模拟的 Linux x86-64 与原生 Xeon。模拟环境见[复现说明](../emulation/README.md)。
+- [Xeon 编码层](xeon-amx-encoder.csv)与[预填充投影](xeon-amx-prefill.csv)为单线程合成测试。编码层只收录每轮重置输入的复测。版本、命令和误差基线见[实测说明](../../../docs/amx.md#xeon-单线程实测)。
 - [源码快速开始](../README.md)使用公开上游和动态形状 CAM++。下文的其他记录来自早期实验，含原型与旧版固定形状声纹模型。不同后端上的时长不能相互代替。
 
 ## 输入和对照

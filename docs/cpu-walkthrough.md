@@ -1,0 +1,126 @@
+# MOSS 转写、说话人匹配与 CPU 推理源码导读
+
+MOSS 在一次生成中写出时间、说话人编号和正文。`amx-cpu` 的独立 CPU 引擎把长录音分窗并行生成。每个窗口有各自的上下文，跨窗编号由 CAM++ 声纹和聚类结果统一。
+
+[CPU 快速开始](../benchmarks/cpu/README.md) · [AMX 实测](amx.md) · [评分和测量记录](../benchmarks/cpu/results/README.md)
+
+## 1　从哪里开始读
+
+| 要弄清的问题 | 入口 | 输出或下一步 |
+|---|---|---|
+| 本地音视频怎样变成字幕 | [app/cli.py](../moss_transcribe_diarize/app/cli.py#L47) | HF 或 vLLM → 原文、片段 JSON、SRT、ASS，可选 FFmpeg 烧录 |
+| 浏览器任务怎样执行 | [server.py](../moss_transcribe_diarize/app/server.py#L109) → [jobs.py](../moss_transcribe_diarize/app/jobs.py#L350) | 上传后入队，转写完成进 `waiting_review`，渲染后进 `done` |
+| 本地模型怎样理解声音 | [inference_utils.py](../moss_transcribe_diarize/inference_utils.py#L159) → [处理器](../moss_transcribe_diarize/processing_moss_transcribe_diarize.py#L216) → [模型](../moss_transcribe_diarize/modeling_moss_transcribe_diarize.py#L205) | 把语音投影到文本嵌入空间，整条音频调用一次 `generate` |
+| 怎样用独立 CPU 引擎转写 | [run.py](../benchmarks/cpu/run.py#L373) → [cpu_main.cpp](../benchmarks/cpu/cpu_main.cpp#L98) → [speaker.py](../benchmarks/cpu/speaker.py#L151) | 每窗局部片段 → 全场 JSON，声纹按需启用 |
+| 怎么对比不同加速方案 | [benchmark.py](../benchmarks/cpu/benchmark.py#L54) → [sweep.py](../benchmarks/cpu/sweep.py#L274) → [review.py](../benchmarks/cpu/review.py#L136) | 相同音频、不同配置的耗时、完整性和可选参考评分 |
+| 如何训练 | [finetune.py](../finetune.py#L46) | JSONL → 提示和音频加目标文本 → 监督微调 |
+
+**`mtd-subtitle --device cpu` 仍然走 PyTorch FP32。** 想调试 AMX，从 `run.py` 和 `cpu_main.cpp` 开始。
+
+[ModelRunner](../moss_transcribe_diarize/app/model_runner.py#L127) 首次请求才加载模型，同一实例用锁串行执行。CUDA 环境有对应依赖时先尝试 FlashAttention-2，失败后按 SDPA、eager 的顺序回退。Web 的生成进度按已输出 token 数和预算估算，无法据此定位当前音频时间。
+
+[VllmRunner](../moss_transcribe_diarize/app/vllm_runner.py#L51) 在本地把媒体转换为 WAV，通过 multipart 把音频发往配置的 `/v1/audio/transcriptions` 端点，支持 SSE 和普通 JSON。它转发输出预算，忽略本地 `max_length`。两种后端最终都返回 `TranscriptionResult`，后续的解析、编辑和导出共用同一套逻辑。
+
+## 2　跟着 125 秒音频走一次
+
+以单声道 16 kHz 为例，原始音频共 2,000,000 个采样点。下面的时间维度来自本地合成输入验证，网络宽度采用[正式模型配置](../moss_transcribe_diarize/configuration_moss_transcribe_diarize.py#L23)。
+
+| 步骤 | 数据形状或数值 | 为什么 |
+|---|---|---|
+| [切声学块](../moss_transcribe_diarize/processing_moss_transcribe_diarize.py#L51) | 30、30、30、30、5 秒 | 尾块补到 30 秒。先算真实长度，再补零 |
+| [提取 log-Mel](../moss_transcribe_diarize/processing_moss_transcribe_diarize.py#L72) | `[5, 80, 3000]` | 每 160 个采样点一步，每秒 100 帧 |
+| [Whisper 编码](../moss_transcribe_diarize/modeling_moss_transcribe_diarize.py#L119) | `[5, 1500, 1024]` | 卷积将时间长度减半，24 层编码器在各块内部计算注意力 |
+| [去除填充并重组](../moss_transcribe_diarize/modeling_moss_transcribe_diarize.py#L132) | 每块有效音频位置 `[375, 375, 375, 375, 63]` | 每个位置对应 160 × 2 × 4 = 1,280 个采样点，按块向上取整 |
+| [合帧与投影](../moss_transcribe_diarize/modeling_moss_transcribe_diarize.py#L26) | `[1, 1563, 4096] → [1, 1563, 1024]` | 每 4 帧沿通道拼接。两层线性变换之间用 SiLU，末尾做 LayerNorm。`VQAdaptor` 在这里没有离散码本 |
+| [注入提示](../moss_transcribe_diarize/modeling_moss_transcribe_diarize.py#L182) | 替换 1,563 个音频占位，数字和提示词另计 | `masked_scatter` 把连续向量写到 `audio_token_id` 的位置 |
+| [Qwen3 生成](../moss_transcribe_diarize/modeling_moss_transcribe_diarize.py#L251) | 28 层，自回归生成，词表 151,936 | 输入嵌入和输出投影共用权重，解码出形如 `[0.50][S01]你好[1.20]` 的文本 |
+
+**关键约束**　`audio_feature_lengths` 指每个声学块的有效音频位置数。`audio_chunk_mapping` 指这些块各属于批中的哪条音频。本例后者为 `[0, 0, 0, 0, 0]`。处理器按归属累加长度，展开模板里唯一的 `<|audio_pad|>`。模型按同一顺序拼回特征，核对占位总数后再写入。改合帧比例时应同时检查 [`time_merge`](../moss_transcribe_diarize/modeling_moss_transcribe_diarize.py#L85)、[写死的 `token_len * 4`](../moss_transcribe_diarize/modeling_moss_transcribe_diarize.py#L137)、适配器输入宽度和每秒音频位置数。
+
+**时间标记**　[处理器构造函数](../moss_transcribe_diarize/processing_moss_transcribe_diarize.py#L134)默认间隔 2 秒。[CPU 转换脚本指定的快照](../benchmarks/cpu/prepare_models.py#L10)经校验为 5 秒。两者都允许在音频向量之间插入表示秒数的数字 token。每秒 12.5 个音频位置，5 秒的步长经 `int` 截为 62。用局部 Python 与固定上游的 [C++ 实现](https://github.com/localai-org/moss-transcribe.cpp/blob/190a569c13b4b247450f2fb3b2a431244e84833e/src/audio_span.cpp#L20) 对照，60 秒标记均在第 744 个音频位置之后，末尾还有 6 个位置。这个差值描述输入排列，不能直接当成字幕偏移量。实际起止时间由模型生成。
+
+**缓存验证**　用单层、隐藏维度 16 的随机初始化小模型，输入上述音频特征和人工构造的占位序列，强制生成 3 个 token。开启 KV 缓存，Whisper 执行 1 次，语言模型三次输入长度为 `1565 → 1 → 1`。关闭缓存，Whisper 执行 3 次，输入长度为 `1565 → 1566 → 1567`。这里的 1,565 只包含音频和两个测试 token。对应条件在 [`prepare_inputs_for_generation`](../moss_transcribe_diarize/modeling_moss_transcribe_diarize.py#L351)。
+
+## 3　在哪里切窗，决定了谁能看到前文
+
+| 处理层次 | 125 秒的例子 | 影响 |
+|---|---|---|
+| Whisper 声学块 | 5 块，每块按 30 秒计算 | 编码工作量按块计，最后 5 秒也要算一整块 |
+| 原应用 HF 解码 | 1 个上下文，1,563 个音频位置 | Qwen3 可利用全场前文，KV 随输入与输出长度增长 |
+| CPU 默认解码窗 | 3 个上下文，各有 750、750、63 个音频位置 | 每窗时间从零开始，编号可重置。跨窗句子可能在切点断开 |
+| CPU 预填充块 | 默认至多 512 行，60 秒默认提示约 859 行，分成 512 和 347 | 同窗内连续写入同一份 KV，只有最后一块算首个输出 token |
+| CPU 解码槽 | `2×4×4`、连续调度时两个进程分别得到 1 窗和 2 窗 | 每个进程最多 4 槽，每槽持有独立历史，实际开始只有 3 个活跃槽 |
+
+[`plan`](../benchmarks/cpu/run.py#L30) 用采样点区间分配工作。默认连续划分，也可交错分配。每个工作进程一次启动最多处理 30 窗，超过后再启动 CLI 并重新加载模型。[`worker`](../benchmarks/cpu/run.py#L260) 传入临时 WAV、明确的 `MTD_*` 环境变量和命令行参数。C++ 在临时 WAV 内从零计时，Python [核对长度、结束标记和相对偏移](../benchmarks/cpu/run.py#L206) 后替换为原录音的起点。交错调度也能恢复正确时间顺序。
+
+注意三个入口的默认值。直接运行 [`run.py`](../benchmarks/cpu/run.py#L494) 为 1 进程 × 8 线程 × 1 槽，未指定 `--cam` 时保留局部编号。直接调用 [C++ CLI](../benchmarks/cpu/cpu_main.cpp#L34) 默认 4 槽。[`benchmark.py`](../benchmarks/cpu/benchmark.py#L60) 默认 2 进程 × 4 线程 × 4 槽，开启权重重排和 CAM++。另有 [`hf_cpu.py`](../benchmarks/cpu/hf_cpu.py#L24) 给 HF 加相同的分窗及声纹匹配，专用于公平对照。
+
+## 4　独立 CPU 引擎怎样工作
+
+[`build.sh`](../benchmarks/cpu/build.sh#L15) 从固定提交导出 LocalAI 的 `moss-transcribe.cpp` 和 ggml，应用[转换器补丁](../benchmarks/cpu/converter.patch)，用本分支的 `cpu_main.cpp` 替换上游 CLI。模型加载、Mel、适配器、分词器和 C++ 文本解析来自上游。单看本仓库会找不到 `mt::build_input_ids`、`mt::parse_transcript` 等实现。组装后的源码位于构建工作目录的 `source/`。
+
+### 权重、编码、预填充和逐步解码
+
+1. [`Weights::fuse`](../benchmarks/cpu/cpu_weights.hpp#L66) 合并两套网络的 Q/K/V 矩阵，再合并 Qwen3 的 gate/up。`raw` 保留查表需要的权重，`linear` 可换成适合矩阵乘的重排副本。默认混合 GGUF 中，编码器和适配器的目标线性层用 Q8_0，语言模型和共享词表用 Q4_0。
+2. [`Audio::prompt`](../benchmarks/cpu/cpu_audio.hpp#L128) 按 30 秒切块。`--bwin 2` 可合批计算两个声学块，注意力仍各自独立。编码后按真实长度保留有效部分，适配器完成合帧投影，再与模板嵌入融合。
+3. [`Decoder::prefill`](../benchmarks/cpu/cpu_decode.hpp#L238) 将槽位偏移重置为 0，逐块写入提示。末块只对最后一行做词表投影。每个进程依次完成各槽的初始编码和预填充，随后才批量解码。
+4. [`Graph::run`](../benchmarks/cpu/cpu_decode.hpp#L175) 将 K/V 写入 `slot × capacity + position`，按槽构建因果掩码。各槽共享权重和线程池，读取各自的 K/V。F16 的每个位置占 28 层 × 2 份 × 8 个 KV 头 × 128 维 × 2 字节 = 112 KiB。每槽容量 2,048 时，4 槽的 KV 共 896 MiB。
+5. [`advance`](../benchmarks/cpu/cpu_decode.hpp#L261) 每步输入每个活跃槽的一个 token，贪心选出下一个。默认路径在活跃槽数和按 64 向上对齐的上下文长度不变时复用计算图。缓存容量不足时重新分配、复制并重建图。
+6. [`transcribe` 主循环](../benchmarks/cpu/cpu_main.cpp#L121) 在遇到 EOS 时给空槽补入下一窗。队列耗尽后把最后一个活跃槽的 KV、位置和待消费 token 移到空位。最终按原始窗序输出。触及生成上限会留下 `eos=0`，Python 将本轮判为失败。
+
+### AMX 究竟在哪一步生效
+
+| 开关 | 真正被替换的运算 | 源码 |
+|---|---|---|
+| `--amx-encoder` | Whisper 每层 QKV、输出、FFN 两次投影，24 × 4 = 96 个矩阵 | [构造阶段](../benchmarks/cpu/cpu_weights.hpp#L156) · [编码调用](../benchmarks/cpu/cpu_audio.hpp#L58) |
+| `--amx-prefill` | Qwen3 每层 QKV、输出、gate/up、down，28 × 4 = 112 个矩阵。仅当输入至少 16 行时命中 | [分派条件](../benchmarks/cpu/cpu_weights.hpp#L215) |
+| `--amx-attn` | Whisper 非因果注意力的 QKᵀ 和概率乘 V。BF16 输入，FP32 累加和 softmax，按 32 行处理并屏蔽补齐的键 | [注意力实现](../benchmarks/cpu/amx_attention.hpp#L40) |
+| `--amx` | ggml 自带的 AMX 权重布局，和上述三个自定义开关互斥 | [参数校验](../benchmarks/cpu/run.py#L108) · [权重重排](../benchmarks/cpu/cpu_weights.hpp#L89) |
+
+**逐 token 解码用哪些内核？** 预填充通常一次处理数百行，可复用打包后的权重。增量阶段每槽只有 1 行，进程最多 [8 槽](../benchmarks/cpu/cpu_main.cpp#L62)，达不到自定义投影的 16 行门槛。共享词表投影调用 [ggml](../benchmarks/cpu/cpu_decode.hpp#L165)，注意力默认使用 ggml Flash Attention。
+
+加 `--paired-gqa` 时，[成对查询实现](../benchmarks/cpu/cpu_gqa.hpp#L174)用每个 KV 头同时服务两个查询头。它只在逐 token 解码阶段启用，要求 F16 KV，按各槽的有效位置读取历史，不再为每个槽构建掩码。[`gqa_evidence`](../benchmarks/cpu/run.py#L78) 要求每个非 EOS token 对应 28 层 × 8 个 KV 头，共 224 次查询对计算。判断收益时要同时看活跃槽数、KV 长度、输出 token 数和总时间。
+
+[`Projection`](../benchmarks/cpu/amx_projection.hpp#L81) 在加载阶段把 GGUF 权重逐行解量化再打包。`int8` 按整行缩放，`int8g` 按 256 通道分组。`bf16` 无法恢复先前写入 Q4/Q8 时损失的信息。[`Session::multiply`](../benchmarks/cpu/amx_ops.hpp#L75) 使用 8 个 tile 计算 32 × 32 输出，INT8 或 BF16 每次分别沿归约维处理 64 或 32 个值。按[记录的打包字节数](../benchmarks/cpu/results/amx-quality.csv#L7)，双 INT8 每进程额外占约 710 MiB，双 BF16 占 1,416 MiB，另计原模型、融合副本、KV 和工作区。
+
+**如何确认开关真的生效？** [`Stage` 析构时](../benchmarks/cpu/amx_model.hpp#L37) 汇报矩阵使用数、调用数、行数及字节。[`tile_evidence`](../benchmarks/cpu/run.py#L124) 校验硬件或仿真身份、格式和计数。[600 秒双 INT8 记录](../benchmarks/cpu/results/amx-quality.csv#L7)里，20 个 30 秒块 × 96 得 1,920 次编码投影。10 个 60 秒窗 × 2 个预填充块 × 112 得 2,240 次预填充投影。两个数字均与记录一致。该组注意力仍为 ggml。
+
+## 5　说话人、时间戳和字幕怎样还原
+
+同一位发言人在第一窗叫 `S01`，第二窗可能变成 `S02`。只按数字合并会把人弄混。CPU 代码先完成所有窗口的转写，再执行以下处理。
+
+- [`clean_audio`](../benchmarks/cpu/speaker.py#L74) 按“窗口、局部编号”收集语音，尽量剔除其他人说话的区间及两侧 0.1 秒。干净部分不足半秒时退回最长原始发言。最终不足约 1/3 秒会跳过特征提取。
+- [`CamPlus.extract`](../benchmarks/cpu/speaker.py#L136) 取最多 3 个约 3 秒的片段，计算 80 维滤波器组特征，用 ONNX 模型提取 192 维声纹，合成单位向量。
+- [`cluster`](../benchmarks/cpu/speaker.py#L251) 默认用累计至少 5 秒的局部说话人建簇。采用余弦距离和平均连接，默认距离阈值 0.45。短样本分给最近中心，可靠样本不足两个时改用顺序匹配。全场编号仅在当前录音中有效。`online` 在这里表示按顺序匹配，整条调度仍在转写完成后执行。
+- [`merge`](../benchmarks/cpu/run.py#L323) 把片段裁到窗内，再加上原始偏移。以第二个 60 秒窗为例，`[59.12, 60.02]` 变为 `[119.12, 120.00]`。未开声纹时局部 `S02` 变为 `C0001-S02`。开启后若映射缺失，会回填 `S01` 并增加 `unmatched_segments`，复核时要看计数。
+
+原应用另有[逐字符解析器](../moss_transcribe_diarize/transcript_parser.py#L19)。读到候选结束时间后，等待下一个 `[` 或 `close()` 才提交片段，这样正文中的部分数字方括号能保留。CLI 和 Web 都显式传入 [`postprocess=False`](../moss_transcribe_diarize/app/jobs.py#L395)，保留原始分段。[ASS 导出](../moss_transcribe_diarize/subtitle/export.py#L65) 通过不同垂直位置显示重叠发言。Web 每个 `JobManager` 有一个后台工作线程，重启后中断任务标为失败，已保存片段可直接编辑和重新渲染。
+
+**若要让 Web 使用这套 CPU 引擎**，适合从 [`JobManager._process_job`](../moss_transcribe_diarize/app/jobs.py#L375) 接收结果的地方改起。目前它读取 `TranscriptionResult.text` 再解析，而 CPU 已产出按全场时间排序的 `segments`。优先保留结构化片段、局部编号和异常信息。还要处理非 WAV 转码、进度口径和自定义提示。C++ 目前使用 GGUF 内的默认提示和贪心解码。此处是接入建议，当前分支尚未提供该入口。
+
+## 6　质量和速度如何判断
+
+[评分实现](../benchmarks/cpu/score.py#L41) 按汉字、连续字母数字串计数。CER 按时间拼接比较文本。cpCER 按人拼接后求使编辑距离最小的说话人对应关系，重叠发言时它可以低于 CER。DER 按时间计算漏检、误检和说话人混淆，包含重叠语音，边界容差为零。
+
+| 仓库记录 | CER | cpCER | DER | 可支持的结论 |
+|---|---:|---:|---:|---|
+| [600 秒宿主 CPU 基线](../benchmarks/cpu/results/amx-quality.csv#L2) | 14.874% | 14.316% | 11.049% | 同一段 AISHELL-4 中文音频，10 窗、4 名说话人 |
+| [同一输入，双 INT8 仿真](../benchmarks/cpu/results/amx-quality.csv#L7) | 15.002% | 14.445% | 11.171% | CER 增加 0.128 个百分点。单场数据不足以推断其他录音的质量 |
+
+[早期 M3 Max 原型](../docs/cpu-performance.md#L26)曾将两场各 30 分钟会议的合计用时从 1,124.55 秒降到 234.88 秒。按[最慢进程分解](../benchmarks/cpu/results/m3-stages.csv#L2)，编码和预填充合计占约 70%，解释了优先优化这两段的原因。缩短到 30 秒窗只省 14.50 秒，却把 cpCER 从 19.54% 提到 23.68%。该原型使用旧版声纹实现，Xeon 上的性能需单独测量。
+
+**怎样验收整场速度？** 8 vCPU、32 GB，单条连续一小时会议在 900 秒内完成，包含加载、切窗、转写、声纹、合并和写盘。[`outer_wall_s`](../benchmarks/cpu/sweep.py#L277) 记录外层耗时，参考评分另计。并发进程的 `sum_*_s` 有重叠。[`hour_within_900s`](../benchmarks/cpu/benchmark.py#L40) 仅检查部分环境、完整性条件和最慢一轮的时限，未强制 32 GB、三轮复测或准确率门槛。
+
+## 7　已验证的边界与排查顺序
+
+| 现象 | 本地复现或源码依据 | 首先检查 |
+|---|---|---|
+| HF 长音频尾句缺失 | [默认生成上限](../moss_transcribe_diarize/app/cli.py#L39) 2,048。给解析器一条完整发言加一条未闭合发言，只保留第一条 | 对比 `raw_transcript.txt` 和 `segments.json`，查生成数及 EOS。加大 `max_length` 不会自动提高输出预算 |
+| CPU 看似没有丢段 | [`merge`](../benchmarks/cpu/run.py#L334) 对 60 秒窗内局部 `[60.00, 60.01]` 的测试结果为空，`bad_timestamps=0`，异常表为空 | 越界检查允许 10 毫秒，裁剪后零长度仍被跳过。建议将裁剪后无法保留的片段单独计入 `dropped_segments` |
+| 同一个人跨窗换号 | 缺失映射时会回填 `S01` | 查 `local_speaker`、`speaker`、`unmatched_segments` 和可用发言时长。窗口内部模型已混淆的人，单靠跨窗映射通常无法拆开 |
+| 改了本地模型代码却无变化 | [模型](../moss_transcribe_diarize/app/model_runner.py#L33)与[处理器](../moss_transcribe_diarize/app/model_runner.py#L191)通过 Auto 类和 `trust_remote_code=True` 加载 | 对照运行时类的模块路径及模型快照，确认实际加载哪份实现 |
+| 加速开关开了但耗时未降 | 预填充小尾块会走常规运算，独立解码批量也受槽数限制 | 核对 `amx_stages`、`mean_active_slots`、`worker_gap_s`、输出 token 总数和峰值内存 |
+
+### 微调和推理怎样对应
+
+[`ConversationDataset`](../finetune.py#L46) 要求每条记录依次包含用户文本、用户音频和助手文本。[`DataCollator`](../finetune.py#L81) 混成单声道、按需重采样，把提示、目标和 EOS 组合起来。它用同一套音频展开规则定位目标起点，将提示、音频位置及批内补齐的标签置为 `-100`，只让目标回复和 EOS 参与损失。训练时关闭缓存并绑定词表权重，脚本没有显式冻结编码器或配置 LoRA。CPU 运行器的[模型准备脚本](../benchmarks/cpu/prepare_models.py#L79)会校验指定快照及转换结果，使用自训权重时需独立转换、核对张量规格并验证质量。

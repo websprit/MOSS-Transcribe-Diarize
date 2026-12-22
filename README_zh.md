@@ -27,7 +27,7 @@ MOSS-Transcribe-Diarize 0.9B 支持 50+ 种语言。
 
 **从这里开始：** [本地运行](#快速开始) · [字幕 Web 应用](#字幕-web-应用) · [0.9B 模型下载](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) · [评测](#评测) · [微调指南](FINETUNING.md)
 
-[Intel AMX CPU 版快速开始](benchmarks/cpu/README.md) · [设计与仿真验证](docs/amx.md) · [Linux 离线验收](benchmarks/cpu/linux.md)。目标为 8 vCPU、32 GB，1 小时会议在 15 分钟内完成，原生速度待实测。
+[Intel AMX CPU 版快速开始](benchmarks/cpu/README.md) · [源码导读](docs/cpu-walkthrough.md) · [Xeon 实测](docs/amx.md) · [Linux 离线验收](benchmarks/cpu/linux.md)。目标为 8 vCPU、32 GB，1 小时会议在 15 分钟内完成。
 
 ## 最新动态
 

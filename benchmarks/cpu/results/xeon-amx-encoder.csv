@@ -1,0 +1,4 @@
+type,packed,repeats,min_ms,median_ms,max_ms,median_process_cpu_ms,relative_l2
+q8_0,0,5,649.306,650.492,654.950,650.475,0
+int8,1,5,272.324,276.121,277.037,276.097,0.00961155694
+int8-tile-attn,1,5,78.133,78.764,79.289,78.766,0.00961292473

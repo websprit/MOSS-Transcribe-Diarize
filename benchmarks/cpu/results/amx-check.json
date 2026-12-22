@@ -1,6 +1,6 @@
 {
   "date": "2026-12-22",
-  "scope": "functional correctness only; native AMX throughput unmeasured",
+  "scope": "Functional correctness. See xeon-amx-encoder.csv and xeon-amx-prefill.csv for single-thread timings.",
   "ggml": "eced84c86f8b012c752c016f7fe789adea168e1e",
   "engines": [
     {
@@ -74,6 +74,46 @@
       "arch_prctl_accepted": true,
       "xfd_first_use": 6,
       "compilation": "Linux amd64 with -march=sapphirerapids instead of -march=native, GCC 12.2"
+    },
+    {
+      "backend": "Intel Xeon 6975P-C, KVM guest, Linux x86-64",
+      "engine": "hardware",
+      "virtual_cpus": 8,
+      "cores": 4,
+      "threads_per_core": 2,
+      "source": "1e3842636791b16fe07029ac1179a34196275d60",
+      "compilation": "Static Linux amd64, GCC 12.2, AMX flags from compile-x86.sh",
+      "command": "moss-check-amx --full",
+      "binary_sha256": "a7579d6680f3a03084eed88fab9557c29b324c20a890cb8a37c072aa9951f275",
+      "arch_prctl_accepted": true,
+      "projections": {
+        "cases": 135,
+        "values": 204480,
+        "max_abs": 0.0
+      },
+      "attention": {
+        "cases": 6,
+        "values": 25856,
+        "max_abs": 0.0
+      },
+      "benchmarks": {
+        "threads": 1,
+        "pinned_cpu": 3,
+        "nice": 19,
+        "warmup": 1,
+        "repeats": 5,
+        "prefill": {
+          "file": "xeon-amx-prefill.csv",
+          "command": "moss-kernel-bench 1 5 int8",
+          "binary_sha256": "c6aff36d36357dca5546727282082f1f0d0db2ac7bcb4ec8b2de9b4e720531f9"
+        },
+        "encoder": {
+          "file": "xeon-amx-encoder.csv",
+          "command": "moss-kernel-bench 1 5 encoder int8 tile-attn",
+          "change": "Restore scale, bias and bias_up before each run. Equivalent to the input reload in 1fb9bea, without the later output drift check.",
+          "binary_sha256": "0c2f5a97ff14d65749f2301391b99be32d3db400b0c14327ecfa081f34d0f037"
+        }
+      }
     }
   ],
   "probe": {
