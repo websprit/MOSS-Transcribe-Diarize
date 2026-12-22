@@ -26,9 +26,9 @@
 | [oci-vocab.csv](oci-vocab.csv) | 1024 × 151936 的合成输出投影，单线程三轮，各轮的内存及主缺页数在同轮各行重复记录 |
 | [oci-encoder.csv](oci-encoder.csv) | 整个 Whisper 合成层，常规权重类型及布局 |
 | [oci-w7a8.csv](oci-w7a8.csv) · [oci-attention.csv](oci-attention.csv) | 分别测试整数投影和注意力。前者计完整合成层，后者只计注意力 |
-| [oci-custom-encoder.csv](oci-custom-encoder.csv) | 早期离线镜像的 AVX2 二进制，四种编码内核同轮比较。`packed=1` 在 W7A8 行指自定义整数布局 |
+| [oci-custom-encoder.csv](oci-custom-encoder.csv) | 公开版 AVX2 二进制，四种编码内核同轮比较。`packed=1` 在 W7A8 行指自定义整数布局 |
 
-各单层测试使用随机输入，`relative_l2` 为输出差值的 L2 范数除以参考输出的 L2 范数。比较打包和原布局时，参考为同量化类型的普通布局。比较多个实验内核时，参考为首行。合成层没有转写、声纹或真实模型质量数据。
+编码层的三组结果（常规布局、W7A8、四路对照）已使用修复输入复用问题后的程序重测，细节见[合成层说明](../../../docs/cpu-engine.md)。各单层测试使用随机输入，`relative_l2` 为输出差值的 L2 范数除以参考输出的 L2 范数。比较打包和原布局时，参考为同量化类型的普通布局。比较多个实验内核时，参考为首行。合成层没有转写、声纹或真实模型质量数据。
 
 ## Apple M3 Max 原生 CPU
 

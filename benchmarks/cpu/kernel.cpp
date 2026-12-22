@@ -240,11 +240,14 @@ static void encoder_block(ggml_backend_t cpu, ggml_type type, bool packed, int r
     if (!alloc || !ggml_gallocr_alloc_graph(alloc, graph))
         throw std::runtime_error("graph allocation");
     std::vector<float> ones(d, 1.f), zeros(4 * d, 0.f);
-    ggml_backend_tensor_set(scale, ones.data(), 0, ggml_nbytes(scale));
-    ggml_backend_tensor_set(bias, zeros.data(), 0, ggml_nbytes(bias));
-    ggml_backend_tensor_set(bias_up, zeros.data(), 0, ggml_nbytes(bias_up));
     std::vector<double> elapsed, cpu_ms;
+    std::vector<float> warmup(samples.size());
     for (int i = 0; i <= repeats; ++i) {
+        // The graph allocator recycles even GGML_TENSOR_FLAG_INPUT storage
+        // after its last use. Reload every input outside the timed region.
+        ggml_backend_tensor_set(scale, ones.data(), 0, ggml_nbytes(scale));
+        ggml_backend_tensor_set(bias, zeros.data(), 0, ggml_nbytes(bias));
+        ggml_backend_tensor_set(bias_up, zeros.data(), 0, ggml_nbytes(bias_up));
         ggml_backend_tensor_set(input, samples.data(), 0, ggml_nbytes(input));
         auto ticks = std::clock();
         auto start = Clock::now();
@@ -255,12 +258,24 @@ static void encoder_block(ggml_backend_t cpu, ggml_type type, bool packed, int r
         if (i) {
             elapsed.push_back(wall);
             cpu_ms.push_back(used);
+        } else {
+            ggml_backend_tensor_get(result, warmup.data(), 0, ggml_nbytes(result));
         }
     }
     std::sort(elapsed.begin(), elapsed.end());
     std::sort(cpu_ms.begin(), cpu_ms.end());
     std::vector<float> actual(samples.size());
     ggml_backend_tensor_get(result, actual.data(), 0, ggml_nbytes(result));
+    // Compare the same graph and inputs across passes, before comparing
+    // kernels. A broken reference otherwise always reports zero error.
+    double drift = 0, energy = 0;
+    for (size_t j = 0; j < actual.size(); ++j) {
+        const double delta = double(actual[j]) - warmup[j];
+        drift += delta * delta;
+        energy += double(warmup[j]) * warmup[j];
+    }
+    if (!std::isfinite(drift) || !(energy > 0) || drift > 1e-8 * energy)
+        throw std::runtime_error("encoder output changed after warmup");
     if (!packed && !by_head && !amx_attn)
         ref = actual;
     double error = 0, magnitude = 0;
