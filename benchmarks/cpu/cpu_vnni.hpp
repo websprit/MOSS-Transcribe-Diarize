@@ -11,13 +11,17 @@
 #include <cstring>
 #include <cstdint>
 namespace moss_cpu {
-// A decode-only Q4_0 x Q8_0 projection. Each block contains the original
-// nibbles and FP16 scales of 16 adjacent output channels. The GGUF file and
-// the token embedding lookup are unchanged. One VNNI instruction processes
+// A decode-only Q4_0 x Q8_0 projection. Each block and its scale vector
+// cover 16 adjacent output channels. The GGUF file and token embedding
+// lookup are unchanged. One VNNI instruction processes
 // four adjacent coefficients for every channel.
 class VnniProjection {
-    struct alignas(32) Block {
+    // Interleaving each 256-byte weight block with 32 bytes of scales
+    // makes every other AVX-512 weight load straddle two cache lines.
+    struct alignas(64) Block {
         uint32_t lanes[4][16];
+    };
+    struct alignas(32) Scale {
         uint16_t scale[16];
     };
     struct Input {
@@ -25,9 +29,11 @@ class VnniProjection {
         float scale;
         int32_t fix;
     };
-    static_assert(sizeof(Block) == 288);
+    static constexpr size_t block_bytes = sizeof(Block) + sizeof(Scale);
+    static_assert(block_bytes == 288);
     static_assert(sizeof(Input) == 40 && std::is_trivially_copyable_v<Input>);
     std::vector<Block> packed;
+    std::vector<Scale> scales;
     std::atomic<uint64_t> calls{0}, rows{0};
     int blocks, n;
     static void prepare(ggml_tensor *y, int ith, int nth, void *ptr) {
@@ -64,6 +70,7 @@ class VnniProjection {
             for (int r = 0; r < R; r++)
                 result[r] = _mm512_setzero_ps();
             const auto *w = packed.data() + j * blocks;
+            const auto *ws_block = scales.data() + j * blocks;
             for (int b = 0; b < blocks; b++) {
                 const auto *x = a + b;
                 __m512i dot[R];
@@ -80,7 +87,8 @@ class VnniProjection {
                         dot[r] = _mm512_dpbusd_epi32(dot[r], hi, _mm512_set1_epi32(s.x[l + 4]));
                     }
                 }
-                auto ws = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(w[b].scale)));
+                auto *sc = reinterpret_cast<const __m256i *>(ws_block[b].scale);
+                auto ws = _mm512_cvtph_ps(_mm256_loadu_si256(sc));
                 for (int r = 0; r < R; r++) {
                     auto scale = _mm512_mul_ps(ws, _mm512_set1_ps(x[blocks * r].scale));
                     result[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot[r]), scale, result[r]);
@@ -103,7 +111,7 @@ class VnniProjection {
         // With more than eight active slots the next group needs the same
         // weights. Reuse a small strip in L2 instead of streaming an entire
         // (potentially vocabulary-sized) matrix a second time.
-        const int strip = y->ne[1] > 8 ? std::max(1, int(128 * 1024 / (nb * sizeof(Block)))) : last - first;
+        const int strip = y->ne[1] > 8 ? std::max(1, int(128 * 1024 / (nb * block_bytes))) : last - first;
         for (int j = first; j < last; j += strip) {
             const int stop = std::min(last, j + strip);
             for (int at = 0; at < y->ne[1]; at += 8) {
@@ -128,7 +136,7 @@ class VnniProjection {
     }
 
   public:
-    size_t bytes() const { return packed.size() * sizeof(Block); }
+    size_t bytes() const { return packed.size() * block_bytes; }
     uint64_t matrices() const { return calls.load(std::memory_order_relaxed); }
     uint64_t inputs() const { return rows.load(std::memory_order_relaxed); }
     explicit VnniProjection(const ggml_tensor *w) : blocks(w->ne[0] / 32), n(w->ne[1]) {
@@ -136,11 +144,13 @@ class VnniProjection {
                     !w->extra && w->ne[0] % 32 == 0 && n % 16 == 0);
         GGML_ASSERT(ggml_row_size(GGML_TYPE_Q4_0, 32) == 18 && ggml_row_size(GGML_TYPE_Q8_0, 32) == 34);
         packed.resize(n / 16 * blocks);
+        scales.resize(packed.size());
         for (int j = 0; j < n; j++)
             for (int b = 0; b < blocks; b++) {
                 auto *src = static_cast<const uint8_t *>(w->data) + size_t(j) * w->nb[1] + b * 18;
-                auto &blk = packed[(j / 16) * blocks + b];
-                std::memcpy(&blk.scale[j % 16], src, 2);
+                const auto index = (j / 16) * blocks + b;
+                auto &blk = packed[index];
+                std::memcpy(&scales[index].scale[j % 16], src, 2);
                 for (int l = 0; l < 4; l++)
                     std::memcpy(&blk.lanes[l][j % 16], src + 2 + 4 * l, 4);
             }
