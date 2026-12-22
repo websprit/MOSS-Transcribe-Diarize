@@ -35,6 +35,43 @@ struct Trial {
         return std::chrono::duration<double, std::micro>(Clock::now() - start).count() / repeat;
     }
 };
+#ifdef MTD_VNNI_GQA
+// Each value block has 16 scales. Keep the multiplication and FMA order
+// bit-exact for every possible tail, including a reused partial block.
+static bool check_value_scales() {
+    using namespace moss_cpu::gqa::compact;
+    constexpr int count = 3 * group;
+    Values data[3]{};
+    std::mt19937 rng(71436);
+    for (auto &block : data) {
+        for (auto &s : block.scales)
+            s = (rng() % 4096) / 3451.f;
+        for (auto &row : block.data)
+            for (auto &x : row)
+                x = int(rng() % 255) - 127;
+    }
+    for (int n = 1; n <= count; ++n) {
+        std::vector<float> weights(2 * n);
+        for (auto &x : weights)
+            x = (rng() % 1024) / 1031.f;
+        float actual[2 * dim], expected[2 * dim]{};
+        reduce8(data, n, weights.data(), weights.data() + n, actual);
+        for (int i = 0; i < n; ++i) {
+            const auto &block = data[i / group];
+            for (int h = 0; h < 2; ++h) {
+                float weight = weights[n * h + i] * block.scales[i % group];
+                for (int j = 0; j < dim; ++j) {
+                    auto &value = expected[dim * h + j];
+                    value = std::fma(float(block.data[i % group][j]), weight, value);
+                }
+            }
+        }
+        if (std::memcmp(actual, expected, sizeof(actual)))
+            return false;
+    }
+    return true;
+}
+#endif
 // Independent scalar quantizer, FP64 softmax and accumulation. Exercise
 // 16-position tails, mixed lengths, slot moves, shorter refills and zeros.
 static int check_vnni_gqa() {
@@ -43,6 +80,10 @@ static int check_vnni_gqa() {
     return 3;
 #else
     ggml_cpu_init();
+    if (!check_value_scales()) {
+        std::fprintf(stderr, "VNNI GQA value reduction differs from sequential FP32 FMA\n");
+        return 6;
+    }
     constexpr int heads = 8, stride = heads * dim;
     std::mt19937 rng(27516);
     auto fuzz = [&]() { return (int(rng() % 4095) - 2047) / 1024.f; };

@@ -80,15 +80,23 @@ inline void logits8(const float *q, const Keys *k, int n, float *s0, float *s1) 
 }
 inline void reduce8(const Values *v, int n, const float *s0, const float *s1, float *out) {
     F u[dim / 16]{}, w[dim / 16]{};
-    for (int i = 0; i < n; ++i) {
-        const auto &b = v[i / group];
-        float a = b.scales[i % group];
-        F p = splat(s0[i] * a), r = splat(s1[i] * a);
-        for (int j = 0; j < dim / 16; ++j) {
-            auto bytes = _mm_load_si128(reinterpret_cast<const __m128i *>(b.data[i % group] + 16 * j));
-            F val = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(bytes));
-            u[j] = mac(val, p, u[j]);
-            w[j] = mac(val, r, w[j]);
+    for (int i = 0; i < n; i += group, ++v) {
+        // Apply each token's scale before broadcasting. Preserve the
+        // original FP32 product and the accumulation order for both heads.
+        int count = std::min(group, n - i);
+        __mmask16 live = (1u << count) - 1;
+        auto scale = load(v->scales);
+        alignas(64) float a[group], b[group];
+        store(a, scale * _mm512_maskz_loadu_ps(live, s0 + i));
+        store(b, scale * _mm512_maskz_loadu_ps(live, s1 + i));
+        for (int t = 0; t < count; ++t) {
+            F p = splat(a[t]), r = splat(b[t]);
+            for (int j = 0; j < dim / 16; ++j) {
+                auto bytes = _mm_load_si128(reinterpret_cast<const __m128i *>(v->data[t] + 16 * j));
+                F val = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(bytes));
+                u[j] = mac(val, p, u[j]);
+                w[j] = mac(val, r, w[j]);
+            }
         }
     }
     for (int i = 0; i < dim / 16; ++i) {
