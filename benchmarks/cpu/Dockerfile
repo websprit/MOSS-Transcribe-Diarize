@@ -11,12 +11,18 @@ WORKDIR /opt/moss
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
     OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=1
 COPY --from=deps /deps /usr/local/lib/python3.12/site-packages/
-COPY *.py README.md SHA256SUMS Dockerfile requirements-linux.txt ./
-COPY licenses/ ./licenses/
-COPY bin/ ./bin/
-COPY models/ ./models/
-RUN sha256sum -c SHA256SUMS && python -c 'import numpy, scipy.optimize, rapidfuzz, onnxruntime'
+# setup.sh deliberately creates private files on the host. The image must
+# work with both the unprivileged default and a caller-supplied Docker UID.
+COPY --chmod=0444 *.py README.md SHA256SUMS Dockerfile requirements-linux.txt ./
+COPY --chmod=0444 licenses/*.txt ./licenses/
+COPY --chmod=0555 bin/ ./bin/
+COPY --chmod=0444 models/mixed.gguf models/campplus.onnx ./models/
+# BuildKit can apply the file mode to newly created parent directories, too.
+RUN chmod 0555 /opt/moss /opt/moss/licenses /opt/moss/models
 USER 10001:10001
+RUN sha256sum -c SHA256SUMS && \
+    test -x bin/avx2/moss-transcribe && test -x bin/avx512/moss-transcribe && test -x bin/amx/moss-transcribe && \
+    python -c 'import numpy, scipy.optimize, rapidfuzz, onnxruntime'
 WORKDIR /work
 ENTRYPOINT ["python", "/opt/moss/launch.py"]
 CMD ["--help"]
