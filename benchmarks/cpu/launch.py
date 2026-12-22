@@ -44,7 +44,9 @@ def options(args, key):
 def requires_amx(action, args):
     return action in ("check-amx", "compare") or any(
         options(args, key)
-        for key in ("--amx", "--amx-encoder", "--amx-prefill", "--amx-attn")
+        for key in (
+            "--amx", "--amx-encoder", "--amx-prefill", "--amx-attn", "--amx-prefill-attn"
+        )
     )
 
 
@@ -105,9 +107,11 @@ def main(argv):
   check-amx [--full]
   check-gqa [--full | --bench THREADS REPEATS]
   check-vnni
+  check-gelu
   compare input.wav /work/test [--mode baseline --mode int8-bf16]
   score transcript.json reference.TextGrid
   speaker-errors transcript.json reference.TextGrid
+  meeting-report transcript.json reference.TextGrid
 
 Defaults: 2 workers x 4 threads x 4 slots, 60s windows, Q8/Q4 + CPU_REPACK,
 F16 KV and offline CAM++ (8 workers x 1 thread). Use --plain to disable packing or --amx to try AMX.
@@ -116,6 +120,8 @@ Use --int8-encoder to test W7A8 projections with the supplied mixed model.
 Use --head-attn to test attention with one packed buffer per active head.
 Use --paired-gqa to share F16 K/V reads between decoder query pairs.
 Use --vnni-decode to accelerate Q4_0 decode on AVX-512 VNNI CPUs.
+Use --simd-gelu for AVX-512 Whisper bias and activation.
+Use --amx-prefill-attn for causal prompt attention with F16 K/V.
 MOSS_ISA=auto|avx2|avx512|amx chooses the executable. No external requests.""")
         return
     action, *args = argv
@@ -130,10 +136,14 @@ MOSS_ISA=auto|avx2|avx512|amx chooses the executable. No external requests.""")
         "check-amx",
         "check-gqa",
         "check-vnni",
+        "check-gelu",
+        "meeting-report",
     ):
         raise SystemExit("Unknown command. Use --help.")
     if action == "speaker-errors":
         return execute_script("speaker_errors", args)
+    if action == "meeting-report":
+        return execute_script("meeting_report", args)
     if action == "score":
         return execute_script(action, args)
     if sys.platform != "linux" or platform.machine() not in ("amd64", "x86_64"):
@@ -173,13 +183,15 @@ MOSS_ISA=auto|avx2|avx512|amx chooses the executable. No external requests.""")
             raise SystemExit(str(error)) from error
     if (action == "check-vnni" or options(args, "--vnni-decode")) and isa == "avx2":
         raise SystemExit("VNNI decode requires the AVX-512 or AMX binary")
+    if (action == "check-gelu" or options(args, "--simd-gelu")) and isa == "avx2":
+        raise SystemExit("SIMD GELU requires the AVX-512 or AMX binary")
     print(f"Linux amd64 executable: {isa}", file=sys.stderr)
     base = HERE / "bin" / isa
-    if action == "check-vnni":
+    if action in ("check-vnni", "check-gelu"):
         if args or plain:
-            raise SystemExit("check-vnni does not accept arguments")
+            raise SystemExit(f"{action} does not accept arguments")
         program = str(base / "moss-kernel-bench")
-        os.execv(program, [program, "--check-vnni"])
+        os.execv(program, [program, "--" + action])
     if action == "compare":
         if plain:
             raise SystemExit("Use --mode baseline as the control for AMX comparison")

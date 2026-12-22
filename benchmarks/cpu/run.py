@@ -109,8 +109,22 @@ def gqa_evidence(log, requested, generated):
     return expected if requested else 0
 
 
+def add_attention_args(parser):
+    parser.add_argument(
+        "--amx-prefill-attn",
+        action="store_true",
+        help="Use BF16 tiles for causal Qwen3 prompt attention. Requires F16 KV.",
+    )
+    parser.add_argument(
+        "--simd-gelu",
+        action="store_true",
+        help="Fuse Whisper FFN bias and GELU on AVX-512.",
+    )
+
+
 def add_tile_args(parser):
     add_decode_args(parser)
+    add_attention_args(parser)
     parser.add_argument(
         "--amx-attn",
         action="store_true",
@@ -132,7 +146,11 @@ def add_tile_args(parser):
 def check_tile_args(parser, args):
     if args.paired_gqa and args.kv != "f16":
         parser.error("--paired-gqa requires --kv f16")
-    targeted = args.amx_encoder or args.amx_prefill or args.amx_attn
+    if args.amx_prefill_attn and args.kv != "f16":
+        parser.error("--amx-prefill-attn requires --kv f16")
+    targeted = (
+        args.amx_encoder or args.amx_prefill or args.amx_attn or args.amx_prefill_attn
+    )
     if args.amx_attn and args.head_attn:
         parser.error("Choose --amx-attn or --head-attn")
     if args.amx and (targeted or args.int8_encoder or args.vnni_decode):
@@ -179,6 +197,39 @@ def tile_evidence(log, args):
     if set(stages) != {k for k, (_, mode) in spec.items() if mode}:
         raise RuntimeError("Missing evidence that the requested AMX projections ran")
     return stages
+
+
+def attention_evidence(log, args, engine, intervals, whisper_heads):
+    gelu_rows = whisper_heads // 16 * 1500 if args.simd_gelu else 0
+    gelu = re.findall(r"^SIMD_GELU.*$", log, re.MULTILINE)
+    if gelu != ([f"SIMD_GELU rows={gelu_rows}"] if args.simd_gelu else []):
+        raise RuntimeError("Unexpected number of SIMD GELU rows")
+    causal = re.findall(r"^AMX_PREFILL_ATTN.*$", log, re.MULTILINE)
+    expected = []
+    heads = rows = 0
+    prompts = []
+    if args.amx_prefill_attn:
+        # Derive the causal work from actual unpadded prompt lengths,
+        # independently of the hardware counters and the prompt template.
+        prompts = [
+            int(n)
+            for n in re.findall(r"^CPU_RESULT .* prompt=(\d+)$", log, re.MULTILINE)
+        ]
+        if len(prompts) != len(intervals) or min(prompts) <= 0:
+            raise RuntimeError("Missing or invalid prompt lengths")
+        heads = 28 * 16 * sum(math.ceil(n / args.prefill) for n in prompts)
+        rows = 28 * 16 * sum(prompts)
+        expected = [
+            f"AMX_PREFILL_ATTN engine={engine} type=bf16 heads={heads} rows={rows}"
+        ]
+    if causal != expected:
+        raise RuntimeError("AMX prefill attention did not cover the requested prompts")
+    return {
+        "simd_gelu_rows": gelu_rows,
+        "amx_prefill_attention_heads": heads,
+        "amx_prefill_attention_rows": rows,
+        "amx_prefill_prompt_lengths": prompts,
+    }
 
 
 def parse_run(log, stdout, intervals, args):
@@ -272,6 +323,7 @@ def parse_run(log, stdout, intervals, args):
         "int8_encoder_matrices": enc_matrices,
         "amx_stages": tile_evidence(log, args),
         "amx_attention_heads": head_count if args.amx_attn else 0,
+        **attention_evidence(log, args, expected_engine, intervals, head_count),
         "head_attn": heads,
         "gqa_pairs": gqa_evidence(log, args.paired_gqa, generated),
         "vnni_rows": vnni_evidence(log, args.vnni_decode, generated),
@@ -292,6 +344,8 @@ def worker(lane, groups, total_frames, args, tmp):
         MTD_CPU_INT8_ENCODER=str(int(args.int8_encoder)),
         MTD_CPU_HEAD_ATTN=str(int(args.head_attn)),
         MTD_AMX_ATTN=str(int(args.amx_attn)),
+        MTD_AMX_PREFILL_ATTN=str(int(args.amx_prefill_attn)),
+        MTD_SIMD_GELU=str(int(args.simd_gelu)),
         MTD_CPU_PROFILE="1",
         MTD_CPU_PROMPT_LIMIT=str(128 + 14 * args.chunk_sec),
         MTD_STATIC_KV=str(int(args.static_kv)),
@@ -461,6 +515,8 @@ def transcribe(args):
         "amx_encoder": args.amx_encoder,
         "amx_prefill": args.amx_prefill,
         "amx_attn": args.amx_attn,
+        "amx_prefill_attn": args.amx_prefill_attn,
+        "simd_gelu": args.simd_gelu,
         "simulate_amx": args.simulate_amx,
         "int8_encoder": args.int8_encoder,
         "head_attn": args.head_attn,

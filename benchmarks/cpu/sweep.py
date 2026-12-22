@@ -108,6 +108,10 @@ def commands(args, groups):
             argv.append("--simulate-amx")
         if args.amx_attn:
             argv.append("--amx-attn")
+        if args.amx_prefill_attn:
+            argv.append("--amx-prefill-attn")
+        if args.simd_gelu:
+            argv.append("--simd-gelu")
         if args.repack:
             argv.append("--repack")
         if args.int8_encoder:
@@ -329,6 +333,8 @@ def main():
                 "amx_encoder": args.amx_encoder,
                 "amx_prefill": args.amx_prefill,
                 "amx_attn": args.amx_attn,
+                "amx_prefill_attn": args.amx_prefill_attn,
+                "simd_gelu": args.simd_gelu,
                 "paired_gqa": args.paired_gqa,
                 "vnni_decode": args.vnni_decode,
                 "group_chunks": args.group_chunks,

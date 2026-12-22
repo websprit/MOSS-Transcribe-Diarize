@@ -57,6 +57,12 @@ python "$BENCH/benchmark.py" "$WORK" meeting.wav "$WORK/vnni" \
 
 基准程序启用该选项时先执行数值自检。以独立反量化的双精度点积为参考，覆盖三种输入宽度、1 至 16 行、非均匀线程分区及零输入。非 AVX-512 VNNI 构建会明确拒绝此项。其余配置默认保持原计算方式。
 
+### 编码器激活和预填充注意力
+
+- `--simd-gelu` 在 Whisper 的 24 层前馈网络内融合第一层偏置和 GELU。AVX-512 内核按半个单位分区计算七阶多项式，卷积层保持原实现。先用 `"$WORK/build/moss-kernel-bench" --check-gelu` 逐项核对 262,144 个样本和双精度参考。启用时也会影响 `baseline`。
+- `--amx-prefill-attn` 用 BF16 矩阵块算 Qwen3 的因果注意力，按每个位置的有效前缀归一化。相邻两个查询头共用一次 K/V 打包，使用 F16 缓存和 FP32 累加。`--amx-attn` 独立控制 Whisper 的双向注意力。两种选项均跳过 `baseline`，可和 `--paired-gqa`、`--vnni-decode` 组合。
+- `benchmark.py` 先执行所需自检。运行器按有效音频窗核对 GELU 行数，按实际提示长度和分块大小核对预填充的查询行数、注意力头数。归档后用 `review.py` 可再次检查。不同舍入方式可能改变逐词解码结果，请用同一段人工标注复核。
+
 ### 可复现的依赖和权重
 
 构建脚本从公开的 [LocalAI moss-transcribe.cpp](https://github.com/localai-org/moss-transcribe.cpp/tree/190a569c13b4b247450f2fb3b2a431244e84833e) 和 [ggml](https://github.com/ggml-org/ggml/tree/eced84c86f8b012c752c016f7fe789adea168e1e) 固定提交导出源码，再构建本目录的 CPU 入口。若已有这两个提交的本地检出，设置 `MOSS_CPP_SOURCE` 指向带 `third_party/ggml` 子模块的检出目录。仅构建二进制可用 `MTD_NATIVE_AMX=ON bash "$BENCH/build.sh" "$WORK"`。
@@ -207,6 +213,7 @@ done
 
 - `full` 保留原评分口径，包含插入、删除、替换次数和 DER 的漏检、误检、混淆秒数。重叠语音计入，边界容差为零。
 - S01 的 `[laughs]`、`[noise]`、`[inaudible 时间]` 会被普通分词器拆成字词或数字。`lexical` 额外对两侧剔除这些事件字符串后计分，保留同段可辨认的词。DER 仍以原始发言时段为准。
+- `lexical_deletions` 把同一次最小编辑距离对齐中的漏词按参考发言归组。短发言指不超过 1 秒。重叠组指该段与别的说话人有交集。没有单词级时间戳，因此交集之外的词也会计入该组。时长和重叠是两种分组方式，各组比例不能相加。
 - 若标注结束早于音频，另报 `annotated`。它排除整段都在标注末端之后的预测，对横跨末端的段只裁时间、保留该段文字。报告列出两类段数。原始转写和基准计时不变。
 
 连续中文压力测试使用 [LongAudioSpan 的三条长录音](https://huggingface.co/datasets/holvan/LongAudioSpan/blob/4c9956be3e4fb99e9050b7f09d059786cc789916/metadata/media/native/L.jsonl)。请遵守[研究评测用途和音频限制](https://huggingface.co/datasets/holvan/LongAudioSpan#license-and-data-use)。本包不分发这些录音或转写。已有获准使用的原始文件时，在仓库根目录指定解出的原始 FLAC 目录，按整秒偏移截取。校验值见[003](results/m3-zh-hour.json)和[054、055](results/m3-zh-multi.json)。

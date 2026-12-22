@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from review import review
-from run import add_decode_args, positive
+from run import add_attention_args, add_decode_args, positive
 from sweep import parse_config
 
 HERE = Path(__file__).resolve().parent
@@ -70,7 +70,7 @@ def run(args, binary, model, backend):
         )
     if args.head_attn and "attn-only" in modes:
         raise ValueError("--head-attn cannot be combined with --mode attn-only")
-    if args.amx_attn and modes == ["baseline"]:
+    if (args.amx_attn or args.amx_prefill_attn) and modes == ["baseline"]:
         raise ValueError(
             "Use --mode attn-only to run AMX attention without projections"
         )
@@ -80,37 +80,32 @@ def run(args, binary, model, backend):
         raise ValueError("Use a compatible setup.sh build or an AMX bundle")
     if backend == "amx" and os.environ.get("MOSS_TRANSLATED_TEST") == "1":
         raise ValueError("AMX measurements require a native Linux host")
+
+    def verify(program, flag, name, *markers):
+        test = subprocess.run(
+            [str(binary / program), flag],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        print(test.stdout, end="", flush=True)
+        if test.returncode or not all(m in test.stdout for m in markers):
+            raise RuntimeError(f"{name} verification failed. " + test.stderr[-500:])
+
     if args.paired_gqa:
-        test = subprocess.run(
-            [str(binary / "moss-check-gqa"), "--full"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        print(test.stdout, end="", flush=True)
-        if test.returncode or "GQA_OK cases=24 values=196608 " not in test.stdout:
-            raise RuntimeError("Paired GQA verification failed. " + test.stderr[-500:])
+        verify("moss-check-gqa", "--full", "Paired GQA", "GQA_OK cases=24 values=196608 ")
     if args.vnni_decode:
-        test = subprocess.run(
-            [str(binary / "moss-kernel-bench"), "--check-vnni"],
-            capture_output=True,
-            text=True,
-            check=False,
+        verify(
+            "moss-kernel-bench", "--check-vnni", "VNNI", "VNNI_OK cases=48 values=32640 "
         )
-        print(test.stdout, end="", flush=True)
-        if test.returncode or "VNNI_OK cases=48 values=32640 " not in test.stdout:
-            raise RuntimeError("VNNI verification failed. " + test.stderr[-500:])
+    if args.simd_gelu:
+        verify("moss-kernel-bench", "--check-gelu", "SIMD GELU", "GELU_OK values=262144 ")
     if any(m != "baseline" for m in modes):
-        test = subprocess.run(
-            [str(binary / "moss-check-amx"), "--full"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        print(test.stdout, end="", flush=True)
         expected = "simulation" if backend == "simulate" else "hardware"
-        if test.returncode or f"AMX_OK engine={expected} " not in test.stdout:
-            raise RuntimeError("AMX verification failed. " + test.stderr[-500:])
+        markers = [f"AMX_OK engine={expected} "]
+        if args.amx_prefill_attn:
+            markers.append(f"AMX_CAUSAL_OK engine={expected} cases=12 ")
+        verify("moss-check-amx", "--full", "AMX", *markers)
     wav = args.wav.resolve(strict=True)
     reference = args.textgrid or wav.with_suffix(".TextGrid")
     if args.textgrid and not reference.is_file():
@@ -157,6 +152,8 @@ def run(args, binary, model, backend):
         command.append("--paired-gqa")
     if args.vnni_decode:
         command.append("--vnni-decode")
+    if args.simd_gelu:
+        command.append("--simd-gelu")
     for workers, threads, slots in configs:
         command.extend(["--config", f"{workers}x{threads}x{slots}"])
     args.out.mkdir(parents=True, exist_ok=False)
@@ -168,6 +165,8 @@ def run(args, binary, model, backend):
             options = flags(mode, backend == "simulate")
             if args.amx_attn and mode not in ("baseline", "attn-only"):
                 options.append("--amx-attn")
+            if args.amx_prefill_attn and mode != "baseline":
+                options.append("--amx-prefill-attn")
             subprocess.run([*command, "--out", str(out), *options], check=True)
             for report in review(out, index):
                 check = None
@@ -237,6 +236,7 @@ def main(bundle=None):
     parser.add_argument("--kv", choices=("f16", "q8"), default="f16")
     parser.add_argument("--static-kv", action="store_true")
     add_decode_args(parser)
+    add_attention_args(parser)
     parser.add_argument(
         "--schedule", choices=("contiguous", "interleave"), default="contiguous"
     )
@@ -252,6 +252,8 @@ def main(bundle=None):
     args = parser.parse_args()
     if args.paired_gqa and args.kv != "f16":
         parser.error("--paired-gqa requires --kv f16")
+    if args.amx_prefill_attn and args.kv != "f16":
+        parser.error("--amx-prefill-attn requires --kv f16")
     if bundle is None:
         work = args.work.resolve()
         run(args, work / "build", work / "models", (work / "mode").read_text().strip())

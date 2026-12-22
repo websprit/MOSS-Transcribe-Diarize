@@ -1,5 +1,6 @@
 #pragma once
 #include "cpu_weights.hpp"
+#include "cpu_gelu.hpp"
 #include "encoder_attention.hpp"
 #include "amx_attention.hpp"
 #include "audio_adaptor.hpp"
@@ -19,6 +20,9 @@ class Audio {
     const mt::Tokenizer &tokenizer;
     bool heads = option("MTD_CPU_HEAD_ATTN");
     bool tiled = option("MTD_AMX_ATTN");
+#ifdef __AVX512F__
+    std::unique_ptr<BiasGelu> gelu;
+#endif
 #ifdef MTD_AMX_AVAILABLE
     mtd_cpu::tiles::Attention tiles;
 #endif
@@ -91,7 +95,15 @@ class Audio {
             }
             auto *attended = project(ggml_reshape_2d(ctx, mix, width, t * count), "attn_out");
             x = ggml_add(ctx, x, attended);
-            auto *mid = ggml_gelu_erf(ctx, project(ln(x, p + "ffn_ln"), "ffn_1"));
+            auto *first = weights.audio(ctx, p + "ffn_1.w", ln(x, p + "ffn_ln"));
+            auto *bias = weights.get(p + "ffn_1.b");
+            Tensor *mid;
+#ifdef __AVX512F__
+            if (gelu)
+                mid = gelu->activate(ctx, first, bias);
+            else
+#endif
+                mid = ggml_gelu_erf(ctx, ggml_add(ctx, first, bias));
             x = ggml_add(ctx, x, project(mid, "ffn_2"));
         }
         x = ln(x, "enc.ln_post");
@@ -110,6 +122,13 @@ class Audio {
         : weights(w), c(w.cfg), features(w.model), adaptor(w.model), tokenizer(tok) {
         require(batch == 1 || batch == 2, "expected one or two Whisper windows per batch");
         require(!(heads && tiled), "choose one attention implementation");
+        if (option("MTD_SIMD_GELU")) {
+#ifdef __AVX512F__
+            gelu = std::make_unique<BiasGelu>();
+#else
+            throw std::runtime_error("SIMD GELU requires an AVX-512 build");
+#endif
+        }
         if (heads) {
 #ifdef MTD_HEAD_ATTN_AVAILABLE
             std::fprintf(stderr, "CPU_HEAD_ATTN heads=%d frames=1500\n", c.audio_heads);
@@ -119,6 +138,10 @@ class Audio {
         }
     }
     ~Audio() {
+#ifdef __AVX512F__
+        if (gelu)
+            std::fprintf(stderr, "SIMD_GELU rows=%llu\n", (unsigned long long)gelu->count());
+#endif
 #ifdef MTD_AMX_AVAILABLE
         if (tiled)
             std::fprintf(stderr, "AMX_ATTN engine=%s type=bf16 heads=%llu\n", mtd_cpu::tiles::engine,

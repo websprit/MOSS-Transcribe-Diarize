@@ -120,7 +120,8 @@ class Graph {
         input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden, rows);
         pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, rows);
         indices = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, rows * splits);
-        mask = pairs ? nullptr : ggml_new_tensor_4d(ctx, GGML_TYPE_F16, span, length, 1, batch);
+        const bool tiled = prompt && w.tiled_prompt();
+        mask = (pairs || tiled) ? nullptr : ggml_new_tensor_4d(ctx, GGML_TYPE_F16, span, length, 1, batch);
         for (auto *t : {input, pos, indices, mask})
             if (t)
                 ggml_set_input(t);
@@ -157,6 +158,10 @@ class Graph {
             Tensor *mix;
             if (pairs) {
                 mix = gqa::attention(ctx, q, k, v, pos, pairs);
+#ifdef MTD_AMX_AVAILABLE
+            } else if (tiled) {
+                mix = w.prompt_attention(ctx, q, k, v, pos);
+#endif
             } else {
                 mix = ggml_flash_attn_ext(ctx, q, k, v, mask, 1.f / std::sqrt(float(d)), 0.f, 0.f);
                 ggml_flash_attn_ext_set_prec(mix, GGML_PREC_F32);
@@ -240,6 +245,7 @@ class Decoder {
                 "unexpected Qwen3 dimensions");
         require(block > 0 && block <= 16384, "invalid prefill block size");
         require(!paired || type == GGML_TYPE_F16, "paired GQA requires F16 KV");
+        require(!w.tiled_prompt() || type == GGML_TYPE_F16, "AMX prefill attention requires F16 KV");
         require(vocab->type == GGML_TYPE_F32 || (traits && traits->to_float), "cannot unpack vocabulary");
         if (option("MTD_STATIC_KV"))
             reserve(limit);

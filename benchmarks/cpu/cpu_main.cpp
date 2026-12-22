@@ -83,6 +83,7 @@ struct Chunk {
     int samples;
     std::vector<int32_t> ids;
     double enc = 0, prefill = 0;
+    size_t prompt_tokens = 0;
     void emit(const mt::Tokenizer &tokenizer) const {
         std::printf("{\"offset\":%.8f,\"duration\":%.8f,\"segments\":[", start / 16000., samples / 16000.);
         bool first = true;
@@ -124,6 +125,7 @@ int transcribe(int argc, char **argv) {
         auto start = Clock::now();
         auto prompt = audio.prompt(wave.samples.data() + chunk.start, chunk.samples);
         chunk.enc = elapsed(start);
+        chunk.prompt_tokens = prompt.size() / w.cfg.text_hidden;
         require(prompt.size() <= size_t(prompt_limit) * w.cfg.text_hidden, "prompt exceeds KV bound");
         start = Clock::now();
         next[slot] = decoder.prefill(slot, prompt);
@@ -145,8 +147,8 @@ int transcribe(int argc, char **argv) {
                 ++j;
                 continue;
             }
-            std::fprintf(stderr, "CPU_RESULT chunk=%zu eos=%d generated=%zu enc=%.3fms prefill=%.3fms\n",
-                         live[j], int(eos), chunk.ids.size(), chunk.enc, chunk.prefill);
+            std::fprintf(stderr, "CPU_RESULT chunk=%zu eos=%d generated=%zu enc=%.3fms prefill=%.3fms prompt=%zu\n",
+                         live[j], int(eos), chunk.ids.size(), chunk.enc, chunk.prefill, chunk.prompt_tokens);
             if (submitted < chunks.size()) {
                 load(int(j)); // Reuse this slot immediately, resetting its position.
             } else {

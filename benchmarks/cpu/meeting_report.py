@@ -34,6 +34,43 @@ def lexical_segments(segments):
     return [dict(s, text=EVENT.sub(replace, s["text"])) for s in segments], dict(counts)
 
 
+def deletion_groups(ref, hyp):
+    """Attribute deletions from one minimum-edit alignment to reference turns.
+
+    Reference tokens have no individual timestamps. Mark a whole turn when
+    it intersects another speaker. The duration and overlap splits are
+    complementary within each pair, but must not be added across pairs.
+    """
+    turns = sorted(ref, key=lambda s: (s["start"], s["end"]))
+    active, overlap = [], set()
+    for i, turn in enumerate(turns):
+        active = [j for j in active if turns[j]["end"] > turn["start"]]
+        for j in active:
+            if turn["speaker"] != turns[j]["speaker"]:
+                overlap.update((i, j))
+        active.append(i)
+    words, groups = [], []
+    totals, deleted = Counter(), Counter()
+    for i, turn in enumerate(turns):
+        seq = tokens([turn])[0]
+        keys = (
+            "short" if turn["end"] - turn["start"] <= 1 else "long",
+            "overlap" if i in overlap else "solo",
+        )
+        words.extend(seq)
+        groups.extend([keys] * len(seq))
+        for k in keys:
+            totals[k] += len(seq)
+    for op in Levenshtein.editops(words, tokens(hyp)[0]):
+        if op.tag == "delete":
+            deleted.update(groups[op.src_pos])
+    return {
+        k: {"units": n, "deletions": deleted[k], "percent": round(100 * deleted[k] / n, 3)}
+        for k, n in totals.items()
+        if n
+    }
+
+
 def metrics(ref, hyp):
     row = score(ref, hyp)
     errors = breakdown(ref, hyp)
@@ -83,8 +120,9 @@ def report(meeting, grid):
             annotated=metrics(ref, covered),
         )
     reference, events = lexical_segments(ref)
+    output, predicted_events = lexical_segments(hyp)
+    result["lexical_deletions"] = deletion_groups(reference, output)
     if events and tokens(reference)[0]:
-        output, predicted_events = lexical_segments(hyp)
         lexical = score(reference, output)
         result["lexical"] = {
             "ref_events": events,

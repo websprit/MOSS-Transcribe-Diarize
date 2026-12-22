@@ -4,6 +4,7 @@
 #include "ggml_extend.hpp"
 #include "ggml-cpu.h"
 #include "amx_model.hpp"
+#include "amx_attention.hpp"
 #include "cpu_vnni.hpp"
 #include "encoder_i8.hpp"
 #include <cstdlib>
@@ -42,6 +43,7 @@ class Weights {
 #endif
 #ifdef MTD_AMX_AVAILABLE
     std::unique_ptr<mtd_cpu::tiles::Stage> encoder, prefill;
+    std::unique_ptr<mtd_cpu::tiles::Attention> causal;
 #endif
 #ifdef MTD_INT8_AVAILABLE
     std::unordered_map<Tensor *, std::unique_ptr<mtd_cpu::Int8Projection>> integers;
@@ -154,13 +156,16 @@ class Weights {
         const char *pre_mode = std::getenv("MTD_AMX_PREFILL");
         const bool amx = option("MTD_CPU_AMX"), repack = option("MTD_CPU_REPACK"),
                    integer = option("MTD_CPU_INT8_ENCODER");
-        const bool attention = option("MTD_AMX_ATTN");
+        const bool prompt_attn = option("MTD_AMX_PREFILL_ATTN");
+        const bool attention = option("MTD_AMX_ATTN") || prompt_attn;
         require(!(amx && (enc_mode || pre_mode || integer || repack || attention)) && !(integer && enc_mode),
                 "conflicting encoder or model formats");
         if (enc_mode || pre_mode || attention) {
 #ifdef MTD_AMX_AVAILABLE
             using namespace mtd_cpu::tiles;
             require(request_permission(), "AMX not available or Linux denied XTILEDATA");
+            if (prompt_attn)
+                causal = std::make_unique<Attention>();
             auto find = [&](const std::string &key) { return get(key); };
             if (enc_mode)
                 encoder = std::make_unique<Stage>(
@@ -245,7 +250,25 @@ class Weights {
 #endif
         return ggml_mul_mat(ctx, w, x);
     }
+    bool tiled_prompt() const {
+#ifdef MTD_AMX_AVAILABLE
+        return bool(causal);
+#else
+        return false;
+#endif
+    }
+#ifdef MTD_AMX_AVAILABLE
+    Tensor *prompt_attention(Context *ctx, Tensor *q, Tensor *k, Tensor *v, Tensor *pos) {
+        return causal->prompt(ctx, q, k, v, pos);
+    }
+#endif
     void report_decode() const {
+#ifdef MTD_AMX_AVAILABLE
+        if (causal)
+            std::fprintf(stderr, "AMX_PREFILL_ATTN engine=%s type=bf16 heads=%llu rows=%llu\n",
+                         mtd_cpu::tiles::engine, (unsigned long long)causal->count(),
+                         (unsigned long long)causal->query_rows());
+#endif
 #ifdef MTD_VNNI_AVAILABLE
         if (decode.empty())
             return;

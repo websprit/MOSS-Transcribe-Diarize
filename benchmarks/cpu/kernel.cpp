@@ -9,6 +9,7 @@
 #include "amx_projection.hpp"
 #include "amx_attention.hpp"
 #include "cpu_vnni.hpp"
+#include "cpu_gelu.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -407,7 +408,38 @@ static int check_vnni(ggml_backend_t cpu) {
 #endif
 }
 
+static int check_gelu() {
+#ifdef __AVX512F__
+    moss_cpu::BiasGelu fn;
+    double worst = 0;
+    constexpr int width = 4096;
+    alignas(64) float input[width], bias[width], output[width];
+    // Include all interval boundaries, the origin, and both tails.
+    for (int r = 0; r < 64; ++r) {
+        for (int j = 0; j < width; ++j) {
+            bias[j] = ((j % 137) - 68) / 256.f;
+            input[j] = (r * width + j) / 8192.f - 16.f - bias[j];
+        }
+        fn.apply(input, bias, output, width);
+        for (int j = 0; j < width; ++j) {
+            double x = input[j] + bias[j];
+            double delta = std::abs(.5 * x * std::erfc(-x / std::sqrt(2.)) - output[j]);
+            if (!std::isfinite(delta) || delta > 5.e-7)
+                return 4;
+            worst = std::max(worst, delta);
+        }
+    }
+    std::printf("GELU_OK values=%d max_abs=%.9g\n", width * 64, worst);
+    return 0;
+#else
+    std::fprintf(stderr, "SIMD GELU requires an AVX-512 build\n");
+    return 3;
+#endif
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--check-gelu") == 0)
+        return check_gelu();
     int threads = argc > 1 ? std::max(1, std::atoi(argv[1])) : 1;
     int repeats = argc > 2 ? std::max(1, std::atoi(argv[2])) : 5;
     auto cpu = ggml_backend_cpu_init();

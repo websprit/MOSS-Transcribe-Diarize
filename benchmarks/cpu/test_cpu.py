@@ -250,6 +250,8 @@ esac
     def test_amx_frontend(self):
         self.assertTrue(requires_amx("compare", []))
         self.assertTrue(requires_amx("run", ["--amx-attn"]))
+        self.assertTrue(requires_amx("run", ["--amx-prefill-attn"]))
+        self.assertFalse(requires_amx("run", ["--simd-gelu"]))
         self.assertEqual(flags("baseline", True), [])
         self.assertEqual(flags("attn-only", False), ["--amx-attn"])
         self.assertEqual(flags("attn-only", True), ["--amx-attn", "--simulate-amx"])
@@ -320,6 +322,8 @@ esac
                 "--static-kv",
                 "--paired-gqa",
                 "--vnni-decode",
+                "--simd-gelu",
+                "--amx-prefill-attn",
                 "--group-chunks",
                 "60",
                 "--config",
@@ -333,29 +337,34 @@ esac
                 launch.return_value = SimpleNamespace(
                     stdout=(
                         "GQA_OK cases=24 values=196608 \n"
-                        "VNNI_OK cases=48 values=32640 \nAMX_OK engine=simulation "
+                        "VNNI_OK cases=48 values=32640 \nGELU_OK values=262144 \n"
+                        "AMX_CAUSAL_OK engine=simulation cases=12 \nAMX_OK engine=simulation "
                     ),
                     returncode=0,
                 )
                 main()
-            gqa, vnni, amx, control, attention, both = [
+            gqa, vnni, gelu, amx, control, attention, both = [
                 c.args[0] for c in launch.call_args_list
             ]
             self.assertEqual(Path(gqa[0]).name, "moss-check-gqa")
             self.assertEqual(Path(vnni[0]).name, "moss-kernel-bench")
             self.assertEqual(vnni[1], "--check-vnni")
+            self.assertEqual(gelu[1], "--check-gelu")
             self.assertEqual(Path(amx[0]).name, "moss-check-amx")
             for command in (control, attention, both):
                 self.assertIn("--static-kv", command)
                 self.assertIn("--paired-gqa", command)
                 self.assertIn("--vnni-decode", command)
+                self.assertIn("--simd-gelu", command)
                 self.assertIn("1x8x16", command)
                 self.assertEqual(command[command.index("--group-chunks") + 1], "60")
                 self.assertEqual(command[command.index("--bwin") + 1], "2")
             self.assertNotIn("--simulate-amx", control)
             self.assertNotIn("--amx-attn", control)
+            self.assertNotIn("--amx-prefill-attn", control)
             for command in (attention, both):
                 self.assertEqual(command.count("--amx-attn"), 1)
+                self.assertEqual(command.count("--amx-prefill-attn"), 1)
                 self.assertIn("--simulate-amx", command)
             for flag in ("--amx-encoder", "--amx-prefill"):
                 self.assertNotIn(flag, attention)
@@ -456,6 +465,28 @@ esac
         vnni = dict(doc, profile={"vnni_decode": True}, runs=[{"vnni_rows": 565}])
         vnni_row = dict(row, vnni_decode=True)
         self.assertEqual(audit(vnni, vnni_row), stats)
+        flags = dict(simd_gelu=True, amx_prefill_attn=True, kv="f16", prefill=512)
+        counters = dict(
+            simd_gelu_rows=72000,
+            input_offsets_s=[0, 10],
+            amx_prefill_prompt_lengths=[136, 859],
+            amx_prefill_attention_heads=1344,
+            amx_prefill_attention_rows=445760,
+        )
+        traced = dict(doc, profile=flags, runs=[counters])
+        enabled = dict(row, **flags)
+        self.assertEqual(audit(traced, enabled), stats)
+        for changes in (
+            dict(simd_gelu_rows=71999),
+            dict(amx_prefill_prompt_lengths=[136]),
+            dict(amx_prefill_prompt_lengths=[-1, 996]),
+            dict(amx_prefill_attention_heads=896),
+            dict(amx_prefill_attention_rows=445759),
+        ):
+            with self.assertRaises(ValueError):
+                audit(dict(traced, runs=[dict(counters, **changes)]), enabled)
+        with self.assertRaisesRegex(ValueError, "prefill attention"):
+            audit(traced, dict(enabled, kv="q8"))
         for output, measurement in (
             (doc, vnni_row),
             (vnni, row),
@@ -753,6 +784,8 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
             amx_prefill=None,
             simulate_amx=False,
             amx_attn=False,
+            amx_prefill_attn=False,
+            simd_gelu=False,
             head_attn=False,
             paired_gqa=False,
             vnni_decode=False,
@@ -831,6 +864,24 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
             with self.assertRaises(RuntimeError):
                 parse(bad)
         args.amx_attn = False
+        args.amx_prefill_attn = True
+        args.simd_gelu = True
+        args.prefill = 512
+        test = log.replace("200ms", "200ms prompt=136").replace(
+            "300ms", "300ms prompt=859"
+        )
+        test += (
+            "AMX_PREFILL_ATTN engine=hardware type=bf16 heads=1344 rows=445760\n"
+            "SIMD_GELU rows=108000\n"
+        )
+        self.assertEqual(parse(test)[1]["amx_prefill_attention_rows"], 445760)
+        self.assertEqual(parse(test)[1]["simd_gelu_rows"], 108000)
+        for key in ("hardware", "1344", "445760", "108000", "prompt=136"):
+            with self.assertRaises(RuntimeError):
+                parse(test.replace(key, "0"))
+        args.amx_prefill_attn = args.simd_gelu = False
+        with self.assertRaises(RuntimeError):
+            parse(test)
         args.amx = True
         with self.assertRaises(RuntimeError):
             parse(log + "CPU_REPACK matrices=113")
@@ -846,6 +897,20 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
         self.assertEqual(linked[0]["speaker"], linked[1]["speaker"])
         self.assertEqual((linked[1]["start"], linked[1]["end"]), (1.25, 2.0))
         self.assertEqual(linked[1]["local_speaker"], "S01")
+
+    def test_deletions_by_reference_turn(self):
+        from meeting_report import deletion_groups
+
+        ref = [
+            dict(start=2, end=3, speaker="A", text="four"),
+            dict(start=1, end=2, speaker="B", text="three"),
+            dict(start=0, end=2, speaker="A", text="one two"),
+        ]
+        groups = deletion_groups(ref, [ref[-1]])
+        self.assertEqual(groups["overlap"], dict(units=3, deletions=1, percent=33.333))
+        self.assertEqual(groups["solo"]["deletions"], 1)
+        self.assertEqual(groups["short"]["deletions"], 2)
+        self.assertEqual(groups["long"]["deletions"], 0)
 
     def test_meeting_diagnostics(self):
         from meeting_report import lexical_segments, report

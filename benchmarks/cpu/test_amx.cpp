@@ -130,6 +130,86 @@ static bool test_attention(bool full) {
     std::printf("AMX_ATTN_OK engine=%s cases=%d values=%zu max_abs=%.9g\n", engine, cases, checked, max_abs);
     return true;
 }
+static bool test_causal(bool full) {
+    std::mt19937 rng(909);
+    constexpr int d = 128, kv = 2, nh = 2 * kv;
+    const float scale = 1.f / std::sqrt(float(d));
+    double worst = 0;
+    int cases = 0, checked = 0;
+    for (int t : {1, 31, 32, 33, 65, 347}) {
+        if (!full && t > 33)
+            break;
+        for (bool by_head : {false, true}) {
+            int past = t == 347 ? 512 : (t % 2 ? 0 : 17);
+            int length = past + t, cap = length + 79;
+            auto *ctx = ggml_init({8 * 1024 * 1024, nullptr, false});
+            auto *pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, t);
+            auto *queries = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, nh, t);
+            auto *q = ggml_permute(ctx, queries, 0, 2, 1, 3);
+            auto *x = static_cast<float *>(queries->data);
+            auto sample = [&]() { return float(int(rng() % 33) - 16) / 16.f; };
+            for (int i = 0; i < t; ++i)
+                static_cast<int32_t *>(pos->data)[i] = past + i;
+            for (int i = 0; i < t * nh * d; ++i)
+                x[i] = sample();
+            std::vector<float> keys(length * kv * d), values(length * kv * d);
+            auto cache = [&](std::vector<float> &ref) {
+                auto *a = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, d, cap * kv);
+                auto *p = static_cast<ggml_fp16_t *>(a->data);
+                std::fill_n(p, cap * kv * d, ggml_fp32_to_fp16(NAN));
+                for (int i = 0; i < length; ++i)
+                    for (int h = 0; h < kv; ++h)
+                        for (int j = 0; j < d; ++j) {
+                            float s = sample();
+                            ref[(i * kv + h) * d + j] = s;
+                            p[(by_head ? h * cap + i : i * kv + h) * d + j] = ggml_fp32_to_fp16(s);
+                        }
+                size_t bytes = d * sizeof(ggml_fp16_t);
+                return ggml_view_4d(ctx, a, d, cap, kv, 1, (by_head ? 1 : kv) * bytes,
+                                    (by_head ? cap : 1) * bytes, cap * kv * bytes, 0);
+            };
+            auto *k = cache(keys), *v = cache(values);
+            Attention a;
+            auto *dst = a.prompt(ctx, q, k, v, pos);
+            auto *g = ggml_new_graph(ctx);
+            ggml_build_forward_expand(g, dst);
+            if (ggml_graph_compute_with_ctx(ctx, g, by_head ? 3 : 1) != GGML_STATUS_SUCCESS ||
+                a.count() != nh || a.query_rows() != uint64_t(nh * t))
+                return false;
+            auto *out = static_cast<const float *>(dst->data);
+            for (int r = 0; r < t; ++r) {
+                if (t > 65 && r >= 2 && r < t - 2 && r % 31)
+                    continue;
+                for (int h = 0; h < nh; ++h) {
+                    std::vector<double> logits(past + r + 1);
+                    for (int i = 0; i <= past + r; ++i)
+                        for (int j = 0; j < d; ++j)
+                            logits[i] += double(round_bf(x[(r * nh + h) * d + j] * scale)) *
+                                         keys[(i * kv + h / 2) * d + j];
+                    double sum = 0;
+                    for (double &s : logits)
+                        sum += (s = std::exp(s));
+                    for (double &s : logits)
+                        s = round_bf(float(s / sum));
+                    for (int j = 0; j < d; ++j) {
+                        double expected = 0;
+                        for (int i = 0; i <= past + r; ++i)
+                            expected += logits[i] * values[(i * kv + h / 2) * d + j];
+                        double diff = std::abs(expected - out[(r * nh + h) * d + j]);
+                        if (!std::isfinite(diff) || diff > 5.e-4)
+                            return false;
+                        worst = std::max(worst, diff);
+                        ++checked;
+                    }
+                }
+            }
+            ggml_free(ctx);
+            ++cases;
+        }
+    }
+    std::printf("AMX_CAUSAL_OK engine=%s cases=%d values=%d max_abs=%.9g\n", engine, cases, checked, worst);
+    return true;
+}
 int main(int argc, char **argv) {
     if (argc > 2 || (argc == 2 && std::strcmp(argv[1], "--full")))
         return 2;
@@ -218,6 +298,8 @@ int main(int argc, char **argv) {
     ggml_free(ctx);
     if (!test_attention(full))
         return 7;
+    if (!test_causal(full))
+        return 8;
     ggml_quantize_free();
     std::printf("AMX_OK engine=%s cases=%d values=%zu max_abs=%.9g\n", engine, cases, checked, worst);
     return 0;

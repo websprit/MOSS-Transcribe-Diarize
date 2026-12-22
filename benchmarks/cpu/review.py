@@ -61,6 +61,33 @@ def audit(meeting, measurement):
         != (measurement["generated"] * 113 if vnni else 0)
     ):
         raise ValueError("Inconsistent VNNI decode execution")
+    profile, runs = meeting.get("profile", {}), meeting.get("runs", [])
+    gelu = bool(measurement.get("simd_gelu"))
+    frames = sum(math.ceil(w["duration"] / 30) for w in windows) * 1500
+    if (
+        gelu != bool(profile.get("simd_gelu"))
+        or sum(r.get("simd_gelu_rows", 0) for r in runs) != (frames * 24 if gelu else 0)
+    ):
+        raise ValueError("Inconsistent SIMD GELU execution")
+    causal = bool(measurement.get("amx_prefill_attn"))
+    block = measurement.get("prefill", 0)
+    if (
+        causal != bool(profile.get("amx_prefill_attn"))
+        or (causal and (measurement.get("kv") != "f16" or block <= 0))
+        or sum(len(r.get("amx_prefill_prompt_lengths", [])) for r in runs)
+        != (len(windows) if causal else 0)
+    ):
+        raise ValueError("Inconsistent AMX prefill attention configuration")
+    for run in runs:
+        lengths = run.get("amx_prefill_prompt_lengths", [])
+        if (
+            any(type(n) is not int or n <= 0 for n in lengths)
+            or (causal and len(lengths) != len(run["input_offsets_s"]))
+            or run.get("amx_prefill_attention_heads", 0)
+            != 28 * 16 * sum(math.ceil(n / block) for n in lengths)
+            or run.get("amx_prefill_attention_rows", 0) != 28 * 16 * sum(lengths)
+        ):
+            raise ValueError("Inconsistent AMX prefill attention execution")
     # A single large error at a cut is more concerning than a few frame
     # rounding errors. Use original times here, before the merge clipped them.
     overshoot = None
@@ -184,6 +211,8 @@ def review(folder, number):
             "amx_encoder",
             "amx_prefill",
             "amx_attn",
+            "amx_prefill_attn",
+            "simd_gelu",
             "simulate_amx",
             "repack",
             "prefill",

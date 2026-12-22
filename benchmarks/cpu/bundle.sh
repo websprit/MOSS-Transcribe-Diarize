@@ -23,7 +23,7 @@ done
 cp "$1/LICENSE" "$dest/licenses/moss-transcribe.cpp.txt"
 cp "$1/third_party/ggml/LICENSE" "$dest/licenses/ggml.txt"
 cp "$here/../../LICENSE" "$dest/licenses/MOSS-Transcribe-Diarize.txt"
-cp "$here"/{run,sweep,launch,speaker,speaker_errors,host,score,benchmark,review}.py "$dest/"
+cp "$here"/{run,sweep,launch,speaker,speaker_errors,meeting_report,host,score,benchmark,review}.py "$dest/"
 cp "$here"/{Dockerfile,requirements-linux.txt} "$dest/"
 cp "$here/linux.md" "$dest/README.md"
 python3 - "$dest" <<'PY'
