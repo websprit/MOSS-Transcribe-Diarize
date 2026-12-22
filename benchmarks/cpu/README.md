@@ -154,6 +154,19 @@ python "$BENCH/run.py" "$WORK/wav/m0.wav" --cli "$CLI" --model "$MODEL" \
 python "$BENCH/score.py" "$WORK/m0.json" "$WORK/raw/L_R003S01C02.TextGrid"
 ```
 
+要避免只用一场会议选型，先用 `--sample` 初筛，再换两场录音，每次取前 600 秒。`--sample` 默认取 m0，接受 m0 至 m3。在已运行 `setup.sh` 的环境下执行以下命令，样本标注会自动配对。
+
+```bash
+for sample in m2 m3; do
+  python "$BENCH/prepare_audio.py" --raw "$WORK/raw" --download \
+    --sample "$sample" --out "$WORK/$sample"
+  python "$BENCH/benchmark.py" "$WORK" "$WORK/$sample/meeting.wav" "$WORK/$sample-screen" \
+    --mode baseline --mode int8-int8 --mode int8-bf16 --mode int8g-bf16 --amx-attn
+  python "$BENCH/benchmark.py" "$WORK" "$WORK/$sample/meeting.wav" "$WORK/$sample-ggml" \
+    --mode int8-int8 --mode int8-bf16
+done
+```
+
 [数据集](https://huggingface.co/datasets/AISHELL/AISHELL-4)由脚本固定版本，校验 SHA-256 后取 8 声道输入的第 0 声道、前 1800 秒。m0、m1 分属两场会议，m2、m3 用于独立复测。每次处理一条录音，跨会议不合并说话人。评分按中文单字、连续英文或数字串计数，忽略大小写、标点和空白。总体 CER 与 cpCER 按参考字词数加权，DER 按参考说话人时长加权。
 
 `handy-timing.patch` 仅用于 [Handy 的固定版本](https://github.com/handy-computer/transcribe.cpp/tree/fcdf11ce393741db1bf7a84c9d3b6d74c6684866) 单请求对照。它推迟 KV 初次分配并打印阶段时间，使用该项目[配套 GGUF](https://huggingface.co/handy-computer/moss-transcribe-diarize-gguf/tree/5780e665a3eb60694e0402ed25b6775ee587681b)。云端小样本命令使用 `--backend cpu --threads 2 --diarize --timestamps segment --kv-type f16 --n-ctx 768`，仅适用该 30 秒切片。不要给长音频沿用如此小的上下文。

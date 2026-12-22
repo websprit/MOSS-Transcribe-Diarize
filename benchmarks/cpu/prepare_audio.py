@@ -1,7 +1,8 @@
-"""Recreate two AISHELL-4 pairs or a continuous hour from MS-Bench."""
+"""Recreate AISHELL-4 screening samples, two pairs or an hour from MS-Bench."""
 
 import argparse
 import hashlib
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -98,8 +99,10 @@ def main():
     which = parser.add_mutually_exclusive_group()
     which.add_argument(
         "--sample",
-        action="store_true",
-        help="First ten minutes of m0 and its full reference",
+        nargs="?",
+        const="m0",
+        choices=("m0", "m1", "m2", "m3"),
+        help="First ten minutes and the full reference of one meeting (default m0)",
     )
     which.add_argument(
         "--holdout", action="store_true", help="Second pair of recordings"
@@ -126,18 +129,23 @@ def main():
         channel_zero(wav, dest, 1, 3600)
         print(f"{digest(dest)}  {dest}  {ref}")
         return
-    for i in range(2, 4) if args.holdout else range(1 if args.sample else 2):
+    selected = range(2, 4) if args.holdout else range(2)
+    if args.sample:
+        selected = [int(args.sample[1])]
+    for i in selected:
         name, sha, grid_sha = FILES[i]
         flac = args.raw / f"{name}.flac"
         ref = args.raw / f"{name}.TextGrid"
         get(flac, "wav", sha, args.download)
         get(ref, "TextGrid", grid_sha, args.download)
         dest = args.out / ("meeting.wav" if args.sample else f"m{i}.wav")
+        sample_ref = dest.with_suffix(".TextGrid")
+        if args.sample and sample_ref.exists():
+            raise FileExistsError(sample_ref)
         channel_zero(flac, dest, 8, 600 if args.sample else 1800)
         if args.sample:
-            import shutil
-
-            shutil.copyfile(ref, dest.with_suffix(".TextGrid"))
+            shutil.copyfile(ref, sample_ref)
+            ref = sample_ref
         print(f"{digest(dest)}  {dest}  {ref}")
 
 

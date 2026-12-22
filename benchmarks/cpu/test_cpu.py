@@ -38,6 +38,40 @@ from sweep import stage_times
 
 
 class CpuTests(unittest.TestCase):
+    @unittest.skipUnless(find_spec("soundfile"), "requires soundfile")
+    def test_screening_meetings(self):
+        import prepare_audio
+
+        with tempfile.TemporaryDirectory() as temp:
+            raw = Path(temp)
+            for index, args in [(0, []), (2, ["m2"]), (3, ["m3"])]:
+                out = raw / f"sample-{index}"
+                name = prepare_audio.FILES[index][0]
+                grid = raw / f"{name}.TextGrid"
+                grid.write_text(name)
+                command = [
+                    "prepare_audio.py",
+                    "--sample",
+                    *args,
+                    "--raw",
+                    str(raw),
+                    "--out",
+                    str(out),
+                ]
+                with (
+                    patch.object(sys, "argv", command),
+                    patch("prepare_audio.get"),
+                    patch("prepare_audio.digest", return_value="digest"),
+                    patch("prepare_audio.channel_zero") as convert,
+                ):
+                    prepare_audio.main()
+                    convert.assert_called_once_with(
+                        raw / f"{name}.flac", out / "meeting.wav", 8, 600
+                    )
+                    self.assertEqual((out / "meeting.TextGrid").read_text(), name)
+                    with self.assertRaises(FileExistsError):
+                        prepare_audio.main()
+
     def test_amx_probe(self):
         from probe_amx import preflight, xstate
 
