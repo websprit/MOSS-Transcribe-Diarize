@@ -1,0 +1,224 @@
+# Intel AMX 上的 MOSS 会议转写实验
+
+目标是在云厂商标称 **8 vCPU、32 GB** 的单机上，900 秒内完成一条 3,600 秒会议的转写、时间戳和全场说话人匹配。当前已验证软件仿真和模拟 Xeon 中的 Linux x86 指令。**尚无目标服务器的速度数据。** 真机上应先量每个阶段，再看带声纹的整场墙钟和质量。
+
+[AMX 设计和验证](../../docs/amx.md) · [离线镜像](linux.md) · [早期实验](../../docs/cpu-performance.md) · [云机器型与报价](../../docs/cpu-cloud.md) · [结果索引](results/README.md)
+
+## 1. 真机快速开始
+
+从仓库根目录执行。Ubuntu 24.04 示例使用 Python 3.12、GCC 13、CMake 和 util-linux。已有 `uv` 时安装脚本优先使用它创建独立环境。程序不修改主项目的 Python 路径和默认推理行为。
+
+```bash
+sudo apt-get update
+sudo apt-get install -y build-essential cmake git curl patch python3.12-venv util-linux
+BENCH="$PWD/benchmarks/cpu"
+WORK="$PWD/runs/amx-1"
+bash "$BENCH/setup.sh" "$WORK" amx
+source "$WORK/venv/bin/activate"
+
+# 可选的 10 分钟公开样本，下载 AISHELL-4 单场多声道文件后取第一声道
+python "$BENCH/prepare_audio.py" --sample --download --raw "$WORK/raw" --out "$WORK/sample"
+python "$BENCH/benchmark.py" "$WORK" "$WORK/sample/meeting.wav" "$WORK/screen"
+cat "$WORK/screen/comparison.csv"
+```
+
+`setup.sh` 会检查来宾 CPU 特性、构建本机程序、执行 AMX 完整自检，再下载并校验模型。首次准备需要访问 GitHub、PyPI 和 Hugging Face。模型准备完成后可断网推理。纯 CPU 构建与仿真使用新的工作目录，把最后一个参数改成 `cpu` 或 `simulate`。仿真可在 Apple Silicon 上运行，计时不能代表 Xeon。CPU 模式仅跑基线。
+
+默认依次运行 `baseline`、`int8-off`、`int8-int8`、`int8-bf16`、`bf16-bf16`。模式的前后部分分别是编码器和预填充。可用 `--mode` 指定其他组合，`int8g` 按 256 个输入通道分别缩放。对照组沿用同一个二进制、同一份 Q8/Q4 模型和同一批量解码实现。单独加 `--amx-attn` 时，仅对照组以外的配置切换到 BF16 注意力。默认 60 秒切窗，2 进程 × 每进程 4 线程 × 4 个解码槽。槽位共享一个线程池。
+
+```bash
+# 用入围的格式继续测注意力与并行度，示例用 int8-bf16
+python "$BENCH/benchmark.py" "$WORK" "$WORK/sample/meeting.wav" "$WORK/topology" \
+  --mode int8-bf16 --amx-attn --config 1x4x4 --config 1x8x4 --config 2x4x4 --config 1x8x8
+
+# 上线前使用真实、连续、未经拼接的 1 小时会议，按初筛结果替换模式和配置
+python "$BENCH/benchmark.py" "$WORK" meeting.wav "$WORK/hour" \
+  --mode int8-bf16 --config 2x4x4 --repeats 3
+cat "$WORK/hour/comparison.csv"
+```
+
+优先看 `max_s`、`max_cer`、`max_cpcer`、`max_der` 和窗口异常数。10 分钟输入的等比例预算是 150 秒。只有满足输入、声纹和 8 个逻辑 CPU 等检查条件的整场数据才填写 `hour_within_900s`，另需核对供应商规格、实际内存、CPU 限额和输出质量。可用同名 `.TextGrid` 或 `--textgrid` 提供参考标注。未提供标注时错误率列为空。汇总只含数值和配置，子目录中的详细 JSON 含语音内容，请妥善保存。
+
+### 可复现的依赖和权重
+
+构建脚本从公开的 [LocalAI moss-transcribe.cpp](https://github.com/localai-org/moss-transcribe.cpp/tree/190a569c13b4b247450f2fb3b2a431244e84833e) 和 [ggml](https://github.com/ggml-org/ggml/tree/eced84c86f8b012c752c016f7fe789adea168e1e) 固定提交导出源码，再构建本目录的 CPU 入口。若已有这两个提交的本地检出，设置 `MOSS_CPP_SOURCE` 指向带 `third_party/ggml` 子模块的检出目录。仅构建二进制可用 `MTD_NATIVE_AMX=ON bash "$BENCH/build.sh" "$WORK"`。
+
+[模型准备](prepare_models.py)从 [OpenMOSS 固定版本](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize/tree/10304d926740cf5a5cee05a268086e3265197910) 下载五个数据文件，使用 safetensors、NumPy 和 gguf 转换，无需 Torch。声纹使用 [sherpa-onnx 发布的 3D-Speaker CAM++ 中文模型](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models)。脚本校验文件 SHA-256，模型、原始音频和转写内容不进入 Git。已有快照可设置 `MOSS_CHECKPOINT`。下载中断后用 `"$WORK/venv/bin/python" "$BENCH/prepare_models.py" "$WORK"` 继续准备，已验证的文件可以复用。提前放入两个模型文件并设置 `MOSS_OFFLINE_MODELS=1` 可跳过模型下载。
+
+```bash
+CLI="$WORK/build/moss-transcribe"
+MODEL="$WORK/models/mixed.gguf"
+CAM="$WORK/models/campplus.onnx"
+HF="${MOSS_CHECKPOINT:-$WORK/checkpoint}"
+# 可选。比较共享词表保留 Q8_0 时的识别质量和解码成本
+python "$WORK/source/scripts/convert_moss_transcribe_to_gguf.py" \
+  "$HF" --dtype q8q4h8 -o "$WORK/head-q8.gguf"
+python "$BENCH/weights.py" --source "$WORK/source" \
+  --reference "$HF/model-00000-of-00001.safetensors" "$MODEL" > "$WORK/weights.csv"
+```
+
+| 转换选项 | 编码器和适配器的目标线性层 | Qwen3 目标线性层 | 共享词嵌入与输出投影 |
+|---|---|---|---|
+| `q8_0` | Q8_0 | Q8_0 | Q8_0 |
+| `q8q4` | Q8_0 | Q4_0 | Q4_0 |
+| `q8q4h8` | Q8_0 | Q4_0 | Q8_0 |
+| `bf16q4` | BF16 | Q4_0 | Q4_0 |
+| `q4_0` | Q4_0 | Q4_0 | Q4_0 |
+| `f16` | F16 | F16 | F16 |
+
+沿用原转换器的张量白名单和维度约束。其余小张量保留 F32。历史 Q4_K 对照使用另一个预转换文件。分块量化含缩放因子，4 位文件实际大于参数数乘 0.5 字节。
+
+## 2. 处理一条录音
+
+输入限定 16 kHz 单声道、16 位有符号 PCM WAV。其他格式先转为规范 WAV，例如 `ffmpeg -i input.m4a -ac 1 -ar 16000 -c:a pcm_s16le meeting.wav`。下面示例适合开始测试，线程和槽位还需根据机器调整。
+
+```bash
+python "$BENCH/run.py" meeting.wav --cli "$CLI" --model "$MODEL" \
+  --chunk-sec 60 --workers 2 --threads 4 --slots 4 --kv f16 --repack \
+  --cam "$CAM" --link offline --cam-workers 8 --cam-threads 1 --logs "$WORK/logs" --out "$WORK/meeting.json"
+```
+
+- 文件中有 `profile`、每次 CLI 执行的 `runs`、逐窗口 `windows`、带绝对时间戳的 `segments`。输出文件存在时停止，便于留存对照。逐窗片段从 0 开始编号。 `speaker` 为合并后的说话人，`local_speaker` 保留原标签。发言人编号不代表实名。
+- `--workers` 创建多个独立 CLI 进程，`--threads` 指每个进程的 ggml 线程数，`--slots` 指每个进程并行解码的片段数。解码槽共享权重，不单独拥有一组 CPU 线程。脚本会清除继承的 `MTD_*` 环境变量，显式选择 CPU 和参数。槽位不符、缺段、缺少结束标记或超出生成预算时会返回失败。
+- `--group-chunks` 默认 30。一个进程一次最多读入这么多窗口，再依次处理它负责的其余窗口组。降低它可以减少 PCM 峰值，但会增加模型加载次数。跨组使用同一录音的声纹。当前按时间均分任务，各进程结束后集中合并。
+- `--max-new` 是每片段的生成上限，默认 60 秒为 1440，120 秒为 2880。多槽最多 3072。密集语音触顶时先缩短窗口或增加预算，禁止把截断输出当加速结果。`--prefill` 默认 512，`--bwin` 是编码器一次合并的 30 秒窗口数，默认 1。
+- `--link offline` 对整场同一窗口内同一说话人的干净发言提取 CAM++ 特征，在全场按余弦距离做平均连接层次聚类。默认以至少 5 秒的发言建簇，相似度阈值 0.55，短发言分配给最近的中心。有效样本太少时回退到顺序匹配。`--link online` 是对照用的贪心合并，用于逐窗匹配对照。`--cam` 接受输入 `x [N,T,80]` 或 `fbank [1,1,300,80]`、输出 192 维的 CAM++ ONNX。
+- `--cam-workers` 控制同时提取声纹的窗口数，源码默认 1。`--cam-threads` 为 ONNX 会话内部并行度，源码默认 2。镜像默认 `--cam-workers 8 --cam-threads 1`。声纹阶段在 ASR 结束后运行。使用 `--static-kv` 可以提前预留单个槽位的 KV 上限，适用于频繁扩容的密集语音。
+- `--schedule contiguous` 将原始音频分成若干连续区间，再按相同规则分窗。`--schedule interleave` 将各窗按原时间依次轮流交给进程。在聚类之前还原每一窗的绝对时间和全场次序。交替分配可能改善负载平衡，也可能导致每批最后一个槽位等待更久。编码器每次仍以 30 秒为单位处理。
+- `empty_chunks`、`bad_timestamps`、`dropped_segments`、`unmatched_segments` 是复核提示。越界时间裁到窗口内，无效区间被丢弃。原始时间和原文在 `timestamp_anomalies`，可据此复查。极短发言提取不到声纹时暂归 S01 并计入未匹配数。空输出可能来自静音，也可能是推理失败。请同时看最后一句和质量指标。
+- `elapsed_s` 从 WAV 检查前到合并完毕，包含进程启动、模型加载、切段及声纹，不包含外部格式转换、写最终 JSON 和参考标注评分。`peak_single_child_mib` 为最大单个子进程峰值，不能当成并发总内存。多进程的 `sum_*_s` 是进程时间合计，不可直接与墙钟时间相加。
+
+## 3. 在候选服务器上找出最快配置
+
+```bash
+lscpu -e=CPU,CORE,SOCKET,NODE
+grep Cpus_allowed_list /proc/self/status
+cat /sys/fs/cgroup/cpu.max /sys/fs/cgroup/memory.max
+"$WORK/build/moss-kernel-bench" 1 9 > "$WORK/kernel.csv"
+cmake --build "$WORK/build" --target moss-check-int8
+"$WORK/build/moss-check-int8"
+"$WORK/build/moss-kernel-bench" 8 3 encoder w7a8 head > "$WORK/encoder.csv"
+python "$BENCH/sweep.py" meeting.wav --cli "$CLI" --model "$MODEL" \
+  --config 1x4x4 --config 1x8x1 --config 1x8x4 --config 1x8x8 --config 2x4x4 \
+  --pin --smt --repeats 3 --repack --kv f16 --cam "$CAM" --cam-workers 8 --cam-threads 1 \
+  --amx-encoder int8 --amx-prefill bf16 --hourly-usd 0.184 \
+  --out "$WORK/sweep"
+```
+
+每项配置的顺序为 **进程数 × 每进程线程数 × 每进程解码槽位**。该例最多用 8 个逻辑 CPU，价格换成实付每机时美元。先加 `--dry-run` 检查计划。Linux 的 `--pin` 每个物理核选一个逻辑 CPU，先按 NUMA 和 socket 排序，再用 taskset 绑核。加 `--smt` 后，按需使用同核的其他线程。若已有 CPU 划分，用 `--pin --cores 0,2,4,6` 指定实际列表，并调整线程数。macOS 去掉 `--pin --smt`。建议每个 NUMA 节点单独跑一轮。容器的允许列表可能大于 CPU 配额。
+
+`sweep.py` 以外部进程启动至 JSON 写完的时间计算成本和目标，`--target-min` 默认为 15。每个配置所有轮次都达标时 `all_within_time_budget` 为真。短录音按时长折算，仅供初筛。仍需确认整场结果和准确率。Linux 的 `sampled_tree_rss_mib` 每 250 ms 采样一次进程树 RSS 之和，可能重复计算共享页并漏掉短时峰值。独占容器可同时记录 `memory.peak`。
+
+每轮打乱配置顺序，保留各次输出和按中位耗时排序的 `summary.csv`。先用 8 至 15 分钟代表片段筛选，再对入围项跑整场。请用全新输出目录分别测试 F16 与 Q8 KV、有无重排。使用 `--textgrid` 时，输入录音须从对应标注第 0 秒开始。不同机器应采用相同的语料、输出完整性检查、权重与音频通道。
+
+`stages.csv` 给出各轮墙钟贡献。时间最长的工作进程里分别合计编码、预填充、解码时间，再加上串行在后的声纹阶段。启动开销和计时残差进入 `other_s`。`worker_gap_s` 是最长和最短进程的时间差。`margin_s` 用按音频时长折算的目标减去最慢一轮。多次复测 `unique_outputs` 大于 1 时，可根据 `segments_sha256` 和 JSON 查找变化。
+
+`measurements.jsonl` 还记录子进程及其已回收后代消耗的 CPU 秒、平均占用逻辑 CPU 数、主缺页次数。Linux 能读取时另记来宾全局 `guest_steal_pct`、所处 cgroup 的 `cgroup_throttled_s` 和 `cgroup_lifetime_peak_mib`。后者跨越该 cgroup 的整个生命周期，可能包括更早的任务。RSS 每 250 毫秒抽样，短峰值可能漏计，共享页可能重复计数。
+
+### CPU 内核选择
+
+- `--amx-encoder int8 --amx-prefill bf16` 只替换大矩阵。两者可分别省略，或选 `int8`、`int8g`、`bf16`。`--amx-attn` 独立替换 Whisper 自注意力，可与任一大矩阵模式同用。软件仿真构建直接调用 `run.py` 和 `sweep.py` 时需再加 `--simulate-amx`。不要在硬件测试中加此选项。
+- 同一输入并排测量合成矩阵时，使用 `"$WORK/build/moss-kernel-bench" 4 3 encoder int8 tile-attn` 或 `"$WORK/build/moss-kernel-bench" 4 3 bf16`。后一条只比较预填充里的 gate/up 投影。测试忽略模型加载，时间只用于阶段筛选。
+
+- `--int8-encoder` 对 Q8_0 编码器 24 层共 96 个投影做 W7A8。运行时保留原始权重，再按每组 128 元素量化，AVX2、AVX-512 VNNI 与 NEON dot 使用同样的缩放和偏移。`--head-attn` 用按头分配的 Whisper 自注意力。加速与误差见[原生 AMD 实验](../../docs/cpu-engine.md)。源码和镜像默认都不开这两项。二者可分别启用或同时启用，`--int8-encoder` 与 `--amx` 互斥。
+- `moss-kernel-bench THREADS REPEATS encoder` 测一个真实尺寸的合成编码层，普通与打包布局按相同权重比较。加 `w7a8 head` 切到 Q8_0、仅按头、仅整数投影、二者组合的对照。该模式所有误差以第一行 Q8_0 为参考。`encoder amx` 单独测 AMX，需 CPU 和 OS 支持。每组都先预热，计时不含权重打包。
+
+- 普通模式沿用 ggml。 `--repack` 从 CPU backend 获得 `CPU_REPACK` 缓冲区，额外保存兼容线性权重的打包副本。原权重保留给张量视图与 token 查表。混合文件在 AVX2 上重排 113 个矩阵，约多用 320 MiB。当前版本的 x86 重排内核覆盖 Q4_K 和 Q4_0，纯 Q8_0 或 F16 在 x86 上先去掉 `--repack`。
+- `--amx` 与 `--repack` 互斥，实验性使用 ggml 的 AMX INT8 权重布局。需在支持指令集的 Linux Intel 服务器上本地编译，并在 CPU 和操作系统都允许时使用。先运行 `"$WORK/build/moss-kernel-bench" 1 9 amx` 检查可用性、用时与数值误差，再对比真实录音。没有匹配的布局时会报错。编译通过不代表原生性能已验证。AVX2 通用二进制不会在新机器上自动增加 AMX 指令。
+- `kernel.cpp` 对单层 1024 × 6144 的合并 FFN 投影做驻留内存测试，输入行数是 1、2、4、8、128。计时前运行一次，`relative_l2` 表示打包与普通同精度权重输出的相对误差。单层时间受缓存命中、抢占和线程调度影响，不可直接外推端到端时间。
+- 如需官方模型对照，先在独立环境安装本仓库的 `torch-runtime` 和声纹依赖，下载并审查包含 Python 文件的完整 HF 快照，再将 `$HF` 指向该快照。此路径会运行模型代码。用 `python "$BENCH/hf_cpu.py" short.wav --model "$HF" --threads 8 --dtype fp32` 测官方 Transformers FP32 基线。将参数换为 `bf16` 可绕开应用层的强制 FP32。先确认主机有高效 BF16 指令，检查真实算子，再比较速度和质量。长会议加 `--cam "$CAM" --meeting-out "$WORK/hf-m0.json" --chunk-sec 60 --max-new 1440`，执行一遍同样的分段与声纹聚类。
+
+单独测 1,024 × 151,936 的共享词表投影可运行 `"$WORK/build/moss-kernel-bench" 4 5 vocab`。它重复 128 行权重构造同样尺寸的矩阵，避免先创建完整的浮点副本。[老款 EPYC 结果](results/oci-vocab.csv)仅适用于对应的 CPU 和进程配置。
+
+## 4. 复现样本与评分
+
+```bash
+python "$BENCH/prepare_audio.py" --raw "$WORK/raw" --out "$WORK/wav" --download
+python "$BENCH/prepare_audio.py" --raw "$WORK/raw" --out "$WORK/wav" --download --holdout
+python "$BENCH/prepare_audio.py" --raw "$WORK/raw" --out "$WORK/wav" --download --continuous
+python "$BENCH/run.py" "$WORK/wav/m0.wav" --cli "$CLI" --model "$MODEL" \
+  --workers 2 --threads 4 --slots 4 --chunk-sec 60 --kv f16 --repack \
+  --cam "$CAM" --link offline --out "$WORK/m0.json"
+python "$BENCH/score.py" "$WORK/m0.json" "$WORK/raw/L_R003S01C02.TextGrid"
+```
+
+[数据集](https://huggingface.co/datasets/AISHELL/AISHELL-4)由脚本固定版本，校验 SHA-256 后取 8 声道输入的第 0 声道、前 1800 秒。m0、m1 分属两场会议，m2、m3 用于独立复测。每次处理一条录音，跨会议不合并说话人。评分按中文单字、连续英文或数字串计数，忽略大小写、标点和空白。总体 CER 与 cpCER 按参考字词数加权，DER 按参考说话人时长加权。
+
+`handy-timing.patch` 仅用于 [Handy 的固定版本](https://github.com/handy-computer/transcribe.cpp/tree/fcdf11ce393741db1bf7a84c9d3b6d74c6684866) 单请求对照。它推迟 KV 初次分配并打印阶段时间，使用该项目[配套 GGUF](https://huggingface.co/handy-computer/moss-transcribe-diarize-gguf/tree/5780e665a3eb60694e0402ed25b6775ee587681b)。云端小样本命令使用 `--backend cpu --threads 2 --diarize --timestamps segment --kv-type f16 --n-ctx 768`，仅适用该 30 秒切片。不要给长音频沿用如此小的上下文。
+
+`--continuous` 另从 [MS-Bench](https://huggingface.co/datasets/ASLP-lab/MS-Bench/tree/cfdd0f6fca0dd8d4391788a8dd2bd39b08c15ef6) 的 4 人英语对话 S01 取前 3600 秒，输出 `s01-1h.wav`。输入未经拼接，声纹聚类覆盖这一小时。标注文件是 `S01.TextGrid`。评分脚本的 `cer`、`cpcer` 对该文件按连续英文数字串计算，与中文字符错误率分开解释。
+
+连续中文压力测试使用 [LongAudioSpan 的三条长录音](https://huggingface.co/datasets/holvan/LongAudioSpan/blob/4c9956be3e4fb99e9050b7f09d059786cc789916/metadata/media/native/L.jsonl)。请遵守[研究评测用途和音频限制](https://huggingface.co/datasets/holvan/LongAudioSpan#license-and-data-use)。本包不分发这些录音或转写。已有获准使用的原始文件时，在仓库根目录指定解出的原始 FLAC 目录，按整秒偏移截取。校验值见[003](results/m3-zh-hour.json)和[054、055](results/m3-zh-multi.json)。
+
+```bash
+python - audio/native "$WORK" <<'PY'
+import hashlib
+import sys
+from pathlib import Path
+import soundfile as sf
+
+root, dest = map(Path, sys.argv[1:])
+for code, start in [("003", 0), ("054", 1920), ("055", 0)]:
+    path = dest / f"cn-{code}-1h.wav"
+    with sf.SoundFile(root / f"L_ZH_{code}.flac") as src:
+        assert (src.samplerate, src.channels, src.subtype) == (16000, 1, "PCM_16")
+        assert src.frames >= (start + 3600) * 16000
+        src.seek(start * 16000)
+        with sf.SoundFile(path, "x", 16000, 1, subtype="PCM_16") as out:
+            for _ in range(120):
+                out.write(src.read(30 * 16000, dtype="int16"))
+    with path.open("rb") as f:
+        print(code, hashlib.file_digest(f, "sha256").hexdigest())
+PY
+zh_hour() {
+  local file=$1
+  local name=$2
+  shift 2
+  python "$BENCH/sweep.py" "$WORK/cn-$file-1h.wav" --cli "$CLI" --model "$MODEL" \
+    --config 2x4x4 --cam "$CAM" --cam-workers 8 --cam-threads 1 --repack \
+    --out "$WORK/$name" "$@"
+}
+zh_hour 003 zh-interleave --schedule interleave --repeats 3
+zh_hour 055 zh-055 --repeats 3
+zh_hour 054 zh-054 --repeats 1
+zh_hour 055 zh-055-fast --repeats 1 --int8-encoder --head-attn
+```
+
+## 5. 制作可搬运的 amd64 镜像
+
+以下在本地 Docker 中编译 Linux AVX2、AVX-512 VNNI/BF16 和 AMX INT8 三套程序。编译容器使用宿主架构，支持 x86-64 主机和 Apple Silicon。只在本地构建，默认不推送。需要在有模型使用权限的环境操作。
+
+```bash
+# 沿用第 1 节生成的 WORK/source。如仅做交叉编译，可使用
+# SOURCE_ONLY=1 bash "$BENCH/build.sh" "$WORK"
+docker build -t moss-x86-builder:local -f "$BENCH/Dockerfile.cross" "$BENCH"
+mkdir "$WORK/bin"
+docker run --rm --network none \
+  -v "$WORK/source:/src:ro" -v "$WORK/bin:/out" \
+  -v "$BENCH/compile-x86.sh:/build.sh:ro" \
+  moss-x86-builder:local sh /build.sh /src /out
+
+bash "$BENCH/bundle.sh" "$WORK/source" "$WORK/bin" "$MODEL" "$CAM" "$WORK/linux"
+mkdir "$WORK/linux/wheels"
+docker run --rm --platform linux/amd64 -v "$WORK/linux:/bundle" \
+  python:3.12-slim-bookworm python -m pip download --disable-pip-version-check \
+  --no-cache-dir --only-binary=:all: --require-hashes \
+  -r /bundle/requirements-linux.txt -d /bundle/wheels
+docker build --network none --platform linux/amd64 -t moss-cpu:8vcpu "$WORK/linux"
+docker save -o "$WORK/moss-cpu-8vcpu.tar" moss-cpu:8vcpu
+docker image inspect --format '{{.Id}}' moss-cpu:8vcpu > "$WORK/moss-cpu-8vcpu.id"
+cp "$BENCH/verify-8vcpu.sh" "$BENCH/review.py" "$WORK/"
+```
+
+[镜像内运行及 8 vCPU 验收](linux.md)。原生部署请让选择器根据实际硬件选指令集。仅在支持 AVX2 转译的 OrbStack 上做功能测试时，容器的 CPU flags 可能缺失，可显式使用 `-e MOSS_TRANSLATED_TEST=1`。该模式强制 AVX2，不得将耗时作为云机原生数据。
+
+将 `verify-8vcpu.sh` 与导出的 `moss-cpu-8vcpu.tar`、`moss-cpu-8vcpu.id` 放在同一目录，可直接用 `bash verify-8vcpu.sh meeting.wav new-result`，默认测试一次 2×4×4。脚本按 ID 复用已载入的镜像，缺少 ID 文件时按标签选择。默认带 `--pin --smt`，传 `--no-pin` 可取消绑核。`--cores` 显式指定次序时自动用 `--pin`。同名 `.TextGrid` 会自动挂载并在计时结束后评分。结果保存在 `new-result/bench/`。测试镜像离线启动，不连接任何云厂商 API。
+
+## 6. 通过 Kubernetes 验证
+
+[Job 模板](job.yaml)用于在已装有离线镜像的 Linux amd64 节点上跑同一套 `sweep`。它不包含分发镜像的逻辑，不连接云账号，也不创建存储。模板运行一次，先根据测试环境修改以下部分。
+
+- 在目标节点的容器运行时预载 `moss-cpu:8vcpu`，核对镜像 ID。默认 `imagePullPolicy: Never`。Pod 使用非 root UID 和 GID 10001，根文件系统只读，不挂载服务账号令牌。
+- 将 `moss-benchmark-input` 替换成已有输入 PVC，确认根目录包含可读的 `meeting.wav`。将 `moss-benchmark-results` 换成该 UID 可写的独立输出 PVC。结果写入输出卷的 `<Pod UID>/bench/`。在参数列表末尾添加 `--textgrid` 和 `/input/meeting.TextGrid` 可在计时后评分。
+- 请求和限制均为 8 CPU、12 GiB。12 GiB 是给这套配置起测的容器限额，节点仍按 32 GB 规格选择。检查节点的可分配量和已分配量。标称 8 vCPU 的节点扣除系统预留后可能无法调度请求 8 CPU 的 Pod。这时优先在独立 8 vCPU 实例上用 Docker 做验收。在更大节点使用相同配额仅作补充对照。CPU 独占还取决于 [CPU Manager 策略](https://kubernetes.io/docs/tasks/administer-cluster/cpu-management-policies/)。
+- 原生验收保持 `amd64` 选择条件且不设置转译标志。修改 `--repeats` 后面的次数可做多轮计时。仅在已确认的集群和命名空间应用模板。使用前可执行 `kubectl create --dry-run=server -f "$BENCH/job.yaml"` 校验，真实运行时取掉 `--dry-run=server`。默认不自动重试，结果目录包含转写文本。

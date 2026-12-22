@@ -1,0 +1,59 @@
+# CPU 计时和评分记录
+
+[报告与结论](../../../docs/cpu-performance.md) · [命令和复现](../README.md) · [Linux 验收](../linux.md)
+
+这里保留测量值、输入校验值、校验计数及公开来源。无录音、转写正文、声纹向量或主机地址。自测日期为 2026-12-22。云机、Apple CPU 和转译环境分别记录。时间单位由字段末尾的 `_s` 或 `_ms` 指定，内存为 MiB。评分用百分数，降幅用百分点。资料中的 `2x4x4` 依次是进程数、每进程推理线程数、每进程同时解码的窗口数。
+
+## 公开版 AMX
+
+- [AMX 质量比较](amx-quality.csv)记录同一条 600 秒中文会议上不同计算路径的 EOS、输出、错误率和矩阵计数。基线在宿主机原生运行，其余使用软件 tile 仿真，均不提供目标机器的速度排名。方法与适用范围见 [AMX 说明](../../../docs/amx.md)。
+- [指令验证](amx-check.json)区分软件模拟与 Bochs 运行的 x86-64 Linux 指令。未在原生 Xeon 上运行。重现方式见[模拟器说明](../emulation/README.md)。
+- [源码快速开始](../README.md)使用公开上游和动态形状 CAM++。下文的其他记录来自早期实验，含原型与旧版固定形状声纹模型。不同后端上的时长不能相互代替。
+
+## 输入和对照
+
+- [inputs.csv](inputs.csv) 列出关键文件的字节数和 SHA-256。镜像里的 `mixed.gguf` 对应 `mr-q8q4.gguf`。模型与数据的快照号见[复现说明](../README.md)。
+- [AISHELL-4 测试集](https://huggingface.co/datasets/AISHELL/AISHELL-4/tree/aada72727856313b19d4a030383c426364931dbf/test)的 m0、m1、m2、m3 依次为 `L_R003S01C02`、`L_R004S01C01`、`M_R003S05C01`、`S_R004S02C01`。均为第 0 声道、前 1,800 秒，每次重新进行说话人匹配。合计一小时的数据是 m0 + m1 或 m2 + m3。`m0-30.wav`、`m0-120.wav`、`m0-240.wav` 和 `m0-480.wav` 都从 60 秒处开始，后缀表示长度。镜像包的十分钟初筛样本取 m0 的 0 至 600 秒。
+- [MS-Bench](https://huggingface.co/datasets/ASLP-lab/MS-Bench/tree/cfdd0f6fca0dd8d4391788a8dd2bd39b08c15ef6) 的 S01 为连续一小时英语。评分时按连续英文与数字串分词，报告 WER 与 cpWER。中文按单字和连续英文数字串处理。[评分代码](../score.py)对每场找最优说话人排列。DER 含重叠、不设边界容差。
+- [LongAudioSpan](https://huggingface.co/datasets/holvan/LongAudioSpan/tree/4c9956be3e4fb99e9050b7f09d059786cc789916) 连续中文各取 3,600 秒。003 和 055 从开头，054 从 1,920 秒处开始。输入散列在对应的记录中。没有逐段说话人、时间和文字联合标注，输出人数、覆盖和文本摘要只能用于一致性检查。
+
+## 原生 AMD EPYC 7551，OCI E2 Micro
+
+| 文件 | 内容 |
+|---|---|
+| [oci.json](oci.json) | 真实 30 秒转写，Handy Q4_K_M，300 MiB 人为上限下的阶段和换页数据 |
+| [oci-kernels.csv](oci-kernels.csv) | 1024 × 6144 的合成 gate / up 投影，三轮中位和最大相对误差 |
+| [oci-vocab.csv](oci-vocab.csv) | 1024 × 151936 的合成输出投影，单线程三轮，各轮的内存及主缺页数在同轮各行重复记录 |
+| [oci-encoder.csv](oci-encoder.csv) | 整个 Whisper 合成层，常规权重类型及布局 |
+| [oci-w7a8.csv](oci-w7a8.csv) · [oci-attention.csv](oci-attention.csv) | 分别测试整数投影和注意力。前者计完整合成层，后者只计注意力 |
+| [oci-custom-encoder.csv](oci-custom-encoder.csv) | 早期离线镜像的 AVX2 二进制，四种编码内核同轮比较。`packed=1` 在 W7A8 行指自定义整数布局 |
+
+各单层测试使用随机输入，`relative_l2` 为输出差值的 L2 范数除以参考输出的 L2 范数。比较打包和原布局时，参考为同量化类型的普通布局。比较多个实验内核时，参考为首行。合成层没有转写、声纹或真实模型质量数据。
+
+## Apple M3 Max 原生 CPU
+
+| 文件 | 内容 |
+|---|---|
+| [m3-hf-hour.json](m3-hf-hour.json) · [m3-hours.json](m3-hours.json) | 官方 FP32 与 C++ 各组合。`eight60` 为 2×4×4、连续 60 秒窗、1 个双线程声纹任务，`eight60-fast` 改为 8 个单线程声纹任务。`-hold` 用 m2 + m3。具体开关以记录字段为准 |
+| [m3-stages.csv](m3-stages.csv) · [m3-quality.csv](m3-quality.csv) | 分别按最长进程拆解阶段和按录音分解评分。`speech_s` 为参考说话人秒数，重叠分别计入，`ref_active_s` 为发言区间并集，`ref_overlap_s` 为至少两位参考说话人同时发言的秒数 |
+| [m3-link-diagnostic.csv](m3-link-diagnostic.csv) | 只有 `output` 为实际输出。`local` 和 `segment` 分别按每窗局部说话人、按每条发言选择与参考人发言总重合时间最大的人，无重合时指向出现次数最多的参考人。两者仅用于分析，不能用于推理或称作精度上限 |
+| [m3-timestamps.json](m3-timestamps.json) | 复跑检查原始边界和裁剪。旧记录缺少原始越界信息时，`quality_audit.anomalies` 为 null |
+| [m3-zh-hour.json](m3-zh-hour.json) · [m3-zh-multi.json](m3-zh-multi.json) | 连续中文计时与完整性检查。`union_s` 为输出发言时间并集，`largest_gap_s` 含开头与结尾间隙，`longest_exact_consecutive_repeat` 为相邻非空原文完全相同的最长连续段数 |
+| [s01-eight.json](s01-eight.json) · [s01-alt.json](s01-alt.json) | 连续英语，连续分窗与交替分窗。两组成绩都已按处理 TextGrid 转义引号后的规则重算 |
+| [m3-weights.csv](m3-weights.csv) · [m3-clips.csv](m3-clips.csv) | 8 线程各模型 120 秒对照，以及早期 CLI 测试。`build` 是构建代号，重排是否启用看 `packed`。`sha_prefix` 是合并文本的 SHA-256 前 10 个十六进制字符 |
+| [m3-sweep-eight.csv](m3-sweep-eight.csv) · [m3-runs-eight.csv](m3-runs-eight.csv) | 480 秒同一片段，最多 8 线程，各三轮，汇总及原始进程内计时 |
+| [m3-sweep-release.csv](m3-sweep-release.csv) · [m3-runs-release.csv](m3-runs-release.csv) | 同一片段，最多 12 线程，另一次三轮测试 |
+| [m3-cam.json](m3-cam.json) · [m3-30s-link.json](m3-30s-link.json) | 固定已有 ASR 结果，比对声纹并行、分段与聚类参数 |
+| [m3-30s.json](m3-30s.json) · [m3-handy.json](m3-handy.json) | HF、Handy 的 30 秒及 Handy Q8 按 120 秒单独启动的结果 |
+
+`outer_wall_s` 从启动推理程序到退出，含写出 JSON，评分另计。`elapsed_s` 是程序内部计时。早期 12 线程 `mixed-b4`、`q8-b4` 单独重跑离线声纹，因此外部墙钟留空，使用 `asr_plus_separate_offline_s` 只作分项比较。`sum_*_s` 及 `*_process_sum_s` 是进程时间之和。`peak_single_child_mib` 是最大单个子进程 RSS。`segments_sha256` 对排序键、紧凑 JSON 编码的完整片段列表取 SHA-256，包括时间与说话人。不同配置可有数值差异，比较质量需用标注。
+
+[十分钟基准](m3-screen.json)及[连续中文多人](m3-zh-multi.json)作为早期原型的补充。另有[多配置的量化权重误差](weight-layout.csv)。
+
+## 兼容性和云机参考资料
+
+- [同一代理模型的本地校准](m3-llama.json)与[敏感性分析](cloud-sensitivity.csv)由 [budget.py](../budget.py) 使用。假设与限制见[机器对照](../../../docs/cpu-cloud.md)。
+
+- [amd64-compat.json](amd64-compat.json) 是本机 OrbStack 在 Apple Silicon 上转译 Linux amd64、选择 AVX2 后的功能验证。`cpu_quota` 为 cgroup v2 的 `cpu.max`，`800000 100000` 允许总计 8 份逻辑 CPU 时间。RSS 是进程树抽样，共享页可能重复计算。原生 Intel 或 AMD 目标延迟需在目标机另测。
+- [cloud-bf16.csv](cloud-bf16.csv) 收录其中五个同规格机型的 BF16 vLLM 测试。`strategy` 区分同步单请求、高负载和固定到达率三个阶段。`ttft` 指首 token 延迟，`tpot` 为每个输出 token 的时间，`e2e` 为整请求延迟，`rps` 为每秒请求数。测试不含语音编解码。
+- [cloud-proxy.csv](cloud-proxy.csv) 包含公开的 Qwen1.5-0.5B 代理测试，输入与生成吞吐单位为 token/s，内存带宽为 MB/s。`source` 链接到指定快照。[prices.csv](prices.csv) 是部分厂商的美元单价快照，计费单位见 `unit`。[选机及成本分析](../../../docs/cpu-cloud.md)列出时间、地区、来源与假设。

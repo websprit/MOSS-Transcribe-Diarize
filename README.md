@@ -27,6 +27,8 @@ MOSS-Transcribe-Diarize 0.9B supports 50+ languages.
 
 **Start here:** [Run locally](#quickstart) · [Subtitle Web app](#subtitle-web-app) · [0.9B model weights](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) · [Evaluation](#evaluation) · [Fine-tuning guide](FINETUNING.md)
 
+[Experimental Intel AMX CPU runner](benchmarks/cpu/README.md) · [Implementation and validation](docs/amx.md) · [Linux and Docker benchmarks](benchmarks/cpu/linux.md). Native 8-vCPU performance is still unverified.
+
 ## News
 
 * 2026-10-10: Released the official input method for MOSS-Transcribe-Diarize — [MOSS Input Method](https://mosmos.io/).

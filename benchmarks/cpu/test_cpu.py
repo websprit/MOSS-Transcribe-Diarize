@@ -1,0 +1,619 @@
+"""Tiny tests for splitting, runtime guardrails, speaker mapping and metrics."""
+
+import hashlib
+import json
+import sys
+import tempfile
+import unittest
+import wave
+from importlib.util import find_spec
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from benchmark import flags, is_hour_trial
+from budget import scale, sensitivity
+from host import choose_cores, core_groups, counter_delta, measured, steal_ticks
+from launch import AMX, AVX2, AVX512, choose_isa, kernel_args, requires_amx
+from review import audit, machine, review
+from run import (
+    SR,
+    copy_audio,
+    copy_windows,
+    frame_windows,
+    merge,
+    parse_run,
+    plan,
+    tile_evidence,
+)
+from speaker import WIN, CamPlus, clean_audio, cluster, fbank, windows
+from sweep import stage_times
+
+
+class CpuTests(unittest.TestCase):
+    def test_amx_frontend(self):
+        self.assertTrue(requires_amx("compare", []))
+        self.assertTrue(requires_amx("run", ["--amx-attn"]))
+        self.assertEqual(flags("baseline", True), [])
+        self.assertEqual(
+            flags("off-bf16", True), ["--amx-prefill", "bf16", "--simulate-amx"]
+        )
+        self.assertEqual(flags("int8g-off", False), ["--amx-encoder", "int8g"])
+        self.assertEqual(
+            kernel_args(["4", "2", "--amx-encoder=int8", "--amx-attn"]),
+            ["4", "2", "encoder", "tile-attn", "int8"],
+        )
+        self.assertEqual(
+            kernel_args(["2", "--amx-prefill", "int8g"]), ["2", "5", "int8g"]
+        )
+        self.assertEqual(kernel_args(["--vocab"]), ["1", "5", "vocab"])
+
+    def test_hour_trial_screening(self):
+        report = {
+            "environment": "x86_8_logical",
+            "target_minutes_per_hour": 15,
+            "full_3600s_with_speakers": True,
+            "allowed_cpus": 8,
+            "quota_cpus": 8,
+            "min_speakers": 2,
+            "max_dropped_segments": 0,
+            "max_unmatched_segments": 0,
+        }
+        self.assertTrue(is_hour_trial(report))
+        for key, value in (
+            ("environment", "translation"),
+            ("environment", "tile_simulation"),
+            ("environment", "x86_other_size"),
+            ("allowed_cpus", 4),
+            ("quota_cpus", 6),
+            ("full_3600s_with_speakers", False),
+            ("target_minutes_per_hour", 16),
+            ("max_dropped_segments", 1),
+            ("max_unmatched_segments", 3),
+            ("min_speakers", 0),
+        ):
+            self.assertFalse(is_hour_trial({**report, key: value}))
+
+    def test_guest_is_not_a_cpu_quota(self):
+        host = {
+            "platform": "Linux-test",
+            "architecture": "x86_64",
+            "logical_cpus": 16,
+            "translated_test": False,
+            "cgroup_v2_limits": [
+                {"cpu.max": "800000 100000", "memory.max": "max"},
+                {"cpu.max": "max 100000", "memory.max": str(32 * 2**30)},
+            ],
+        }
+        self.assertEqual(machine(host)["environment"], "x86_other_size")
+        self.assertEqual(machine(host)["quota_cpus"], 8)
+        self.assertEqual(machine(host)["cgroup_limit_gib"], 32)
+        host["logical_cpus"] = 8
+        self.assertEqual(machine(host)["environment"], "x86_8_logical")
+        host["translated_test"] = True
+        self.assertEqual(machine(host)["environment"], "translation")
+
+    def test_review_integrity_and_redaction(self):
+        segments = [
+            {"start": a, "end": b, "text": "private_text"}
+            for a, b in ((1, 4), (3, 6), (9, 10))
+        ]
+        doc = {
+            "segments": segments,
+            "windows": [
+                {"offset": 0, "duration": 10, "generated": 1},
+                {"offset": 10, "duration": 2, "generated": 4},
+            ],
+        }
+        row = {
+            "config": "2x4x4",
+            "trial": 1,
+            "speaker_link": "private_voice.onnx",
+            "audio_s": 12,
+            "chunk_seconds": 10,
+            "outer_wall_s": 2,
+            "chunks": 2,
+            "complete_eos": 2,
+            "segments": 3,
+            "generated": 5,
+            "output_speakers": 2,
+            "segments_sha256": hashlib.sha256(
+                json.dumps(segments, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest(),
+            "stages": dict.fromkeys(
+                (
+                    "encode_s",
+                    "prefill_s",
+                    "decode_s",
+                    "speaker_merge_s",
+                    "other_s",
+                    "worker_gap_s",
+                ),
+                0.1,
+            ),
+        }
+        stats = audit(doc, row)
+        self.assertEqual(stats["union_s"], 6)
+        self.assertEqual(stats["longest_exact_repeat"], 3)
+        self.assertEqual(stats["largest_gap_s"], 3)
+        self.assertIsNone(stats["timestamp_overshoot_s"])
+        warning = {
+            "chunk": 1,
+            "original_start": 1.98,
+            "original_end": 11.92,
+            "action": "clipped",
+        }
+        diagnostic = dict(doc, timestamp_anomalies=[warning])
+        counted = dict(row, bad_timestamps=1, dropped_segments=0)
+        self.assertEqual(audit(diagnostic, counted)["timestamp_overshoot_s"], 9.92)
+        with self.assertRaises(ValueError):
+            audit(diagnostic, dict(counted, dropped_segments=1))
+        with self.assertRaises(ValueError):
+            audit(diagnostic, dict(counted, bad_timestamps=0))
+        warning["chunk"] = -1
+        with self.assertRaises(ValueError):
+            audit(diagnostic, counted)
+        with self.assertRaises(ValueError):
+            audit(doc, dict(row, segments_sha256="corrupt"))
+        with self.assertRaises(ValueError):
+            audit(doc, dict(row, complete_eos=1))
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "bench"
+            base.mkdir()
+            plan = {
+                "host": {"architecture": "arm64"},
+                "commands": {"2x4x4": []},
+                "pin_groups": [],
+                "target_min": 15,
+                "repeats": 1,
+            }
+            (base / "plan.json").write_text(json.dumps(plan))
+            (base / "measurements.jsonl").write_text(json.dumps(row))
+            (base / "2x4x4-0.json").write_text(json.dumps(doc))
+            (result,) = review(Path(tmp), 1)
+            self.assertEqual(result["time_margin_s"], 1)
+            self.assertNotIn("private", str(result))
+            self.assertNotIn("sha256", str(result))
+            (base / "measurements.jsonl").write_text(
+                json.dumps(dict(row, simulate_amx=True))
+            )
+            (sim,) = review(Path(tmp), 1)
+            self.assertIsNone(sim["time_margin_s"])
+            self.assertIsNone(sim["rtf"])
+            self.assertEqual(sim["environment"], "tile_simulation")
+            (base / "measurements.jsonl").write_text(
+                json.dumps(row) + "\n" + json.dumps(row)
+            )
+            with self.assertRaises(ValueError):
+                list(review(base, 2))
+        doc["windows"][1]["offset"] = 0
+        with self.assertRaises(ValueError):
+            audit(doc, row)
+
+    @unittest.skipUnless(
+        all(find_spec(m) for m in ("gguf", "safetensors")), "weight tools"
+    )
+    def test_w7_rounding(self):
+        from weights import w7_values
+
+        source = np.zeros((2, 256), dtype=np.float32)
+        source[1, :6] = [63, -63, 0.6, -0.6, 0.5, -0.5]
+        source[1, 128:130] = [126, -1.6]
+        result = w7_values(source)
+        self.assertEqual(result.shape, source.shape)
+        self.assertFalse(np.any(result[0]))
+        np.testing.assert_array_equal(result[1, :6], [63, -63, 1, -1, 0, 0])
+        np.testing.assert_array_equal(result[1, 128:130], [126, -2])
+
+    def test_proxy_sensitivity(self):
+        # PP doubles but TG halves. They apply to different stages.
+        stages = scale((200, 100, 100), 300, 80, 600, 40)
+        self.assertEqual(stages, (100, 50, 200))
+        result = sensitivity(stages, 850)
+        self.assertAlmostEqual(result["required_fraction"], 350 / 850)
+        self.assertAlmostEqual(result["encoder_limit_s_per_30s"], 5)
+        self.assertAlmostEqual(result["required_encoder_fraction"], 100 / 600)
+        for t in (250, 200):
+            self.assertIsNone(sensitivity(stages, t)["required_encoder_fraction"])
+        with self.assertRaises(ValueError):
+            scale(stages, 10, 15, 0, 15)
+        with self.assertRaises(ValueError):
+            sensitivity(stages, 0)
+
+    def test_host_counters(self):
+        with patch(
+            "host.read_field",
+            return_value="cpu 10 20 30 40 50 60 70 80 90 100\ncpu0 1 2 3",
+        ):
+            self.assertEqual(steal_ticks(), (360, 80))
+        before = {"cpu": (200, 15), "throttle": 2300000}
+        after = {"cpu": (400, 21), "throttle": 2700000, "peak": 2**21}
+        self.assertEqual(
+            counter_delta(before, after),
+            {
+                "guest_steal_pct": 3.0,
+                "cgroup_throttled_s": 0.4,
+                "cgroup_lifetime_peak_mib": 2.0,
+            },
+        )
+        self.assertEqual(counter_delta(after, before), {})
+        self.assertEqual(counter_delta({}, {}), {})
+        output, wall, metrics = measured([sys.executable, "-c", "print(9)"])
+        self.assertEqual(output.strip(), "9")
+        self.assertGreater(wall, 0)
+        self.assertGreaterEqual(metrics["child_cpu_s"], 0)
+
+    def test_parallel_stage_times(self):
+        example = {
+            "profile": {"link_and_merge_s": 0.8},
+            "windows": [
+                {"offset": i * 60, "enc_s": 0.6, "prefill_s": 0.4} for i in range(4)
+            ],
+            "runs": [
+                {
+                    "start": 120,
+                    "duration": 120,
+                    "lane": 1,
+                    "elapsed_s": 4,
+                    "decode_s": 1.8,
+                },
+                {
+                    "start": 0,
+                    "duration": 60,
+                    "lane": 0,
+                    "elapsed_s": 2,
+                    "decode_s": 0.8,
+                },
+                {
+                    "start": 60,
+                    "duration": 60,
+                    "lane": 0,
+                    "elapsed_s": 3,
+                    "decode_s": 1.7,
+                },
+            ],
+        }
+        row = stage_times(example, 6.0)
+        self.assertEqual(row["longest_lane"], 0)
+        self.assertEqual(row["worker_gap_s"], 1.0)
+        self.assertEqual(row["largest_stage"], "decode")
+        self.assertEqual(row["decode_s"], 2.5)
+        self.assertEqual(row["encode_s"], 1.2)
+        self.assertEqual(row["prefill_s"], 0.8)
+        self.assertEqual(row["other_s"], 0.7)
+        example["runs"].pop(0)
+        with self.assertRaises(ValueError):
+            stage_times(example, 6.0)
+
+    def test_isa_guard(self):
+        self.assertTrue(requires_amx("check-amx", []))
+        self.assertTrue(requires_amx("sweep", ["--amx-prefill=bf16"]))
+        self.assertTrue(requires_amx("run", ["--amx-encoder", "int8"]))
+        self.assertFalse(requires_amx("sweep", ["--int8-encoder"]))
+        self.assertEqual(choose_isa(AVX2), "avx2")
+        self.assertEqual(choose_isa(AVX512), "avx512")
+        self.assertEqual(choose_isa(AMX), "avx512")
+        self.assertEqual(choose_isa(AMX, amx=True), "amx")
+        for features, requested in [(set(), "auto"), (AVX2, "avx512"), (AVX512, "amx")]:
+            with self.assertRaises(ValueError):
+                choose_isa(features, requested)
+
+    def test_tile_execution_evidence(self):
+        args = SimpleNamespace(
+            amx_encoder="int8", amx_prefill="bf16", simulate_amx=False
+        )
+        enc = "AMX_STAGE engine=hardware stage=encoder type=int8 weights=96 used=96 calls=192 rows=288000 bytes=302874624"
+        pre = "AMX_STAGE engine=hardware stage=prefill type=bf16 weights=112 used=112 calls=224 rows=95200 bytes=880803840"
+        log = enc + "\n" + pre
+        evidence = tile_evidence(log, args)
+        self.assertEqual(evidence["encoder"]["calls"], 192)
+        self.assertEqual(evidence["prefill"]["used"], 112)
+        for bad in (
+            "",
+            enc,
+            pre,
+            log + "\n" + pre,
+            log.replace("used=112", "used=111"),
+            log.replace("hardware", "simulation"),
+            log.replace("type=int8", "type=int8g"),
+            log.replace("calls=192", "calls=191"),
+            log.replace("rows=95200", "rows=500"),
+        ):
+            with self.assertRaises(RuntimeError):
+                tile_evidence(bad, args)
+        args.simulate_amx = True
+        with self.assertRaises(RuntimeError):
+            tile_evidence(log, args)
+        self.assertEqual(
+            tile_evidence(log.replace("hardware", "simulation"), args)["prefill"][
+                "engine"
+            ],
+            "simulation",
+        )
+
+    def test_allowed_core_groups(self):
+        records = (
+            "# CPU,Node,Socket,Core\n0,0,0,0\n1,0,0,1\n2,1,1,0\n3,0,0,0\n4,0,0,1\n"
+        )
+        with (
+            patch("host.sys.platform", "linux"),
+            patch("host.os.sched_getaffinity", return_value={1, 2, 3, 4}, create=True),
+            patch("host.subprocess.check_output", return_value=records),
+        ):
+            self.assertEqual(core_groups(), [[3], [1, 4], [2]])
+
+    def test_smt_placement(self):
+        groups = [[0, 4], [1, 5], [2, 6], [3, 7]]
+        self.assertEqual(choose_cores(groups, 1, 4), [0, 1, 2, 3])
+        self.assertEqual(choose_cores(groups, 2, 4, True), [0, 1, 4, 5, 2, 3, 6, 7])
+        self.assertEqual(
+            choose_cores([[k] for k in range(8)], 2, 4, True), list(range(8))
+        )
+        with self.assertRaises(ValueError):
+            choose_cores(groups, 1, 8)
+        with self.assertRaises(ValueError):
+            choose_cores(groups, 2, 5, True)
+
+    def test_split_covers_each_frame_once(self):
+        for frames in (1, 60 * SR, 60 * SR + 1, 1801 * SR, 7200 * SR + 45):
+            for workers in (1, 2, 3, 32):
+                for schedule in ("contiguous", "interleave"):
+                    tasks = plan(frames, 60, workers, 4, schedule)
+                    intervals = []
+                    for lane in tasks:
+                        self.assertTrue(lane)
+                        for group in lane:
+                            self.assertTrue(1 <= len(group) <= 4)
+                            self.assertTrue(
+                                all(b - a == 60 * SR for a, b in group[:-1])
+                            )
+                            intervals.extend(group)
+                    self.assertEqual(sorted(intervals), frame_windows(frames, 60))
+                    self.assertEqual(sum(b - a for a, b in intervals), frames)
+        lanes = plan(241 * SR, 60, 2, 2, "interleave")
+        self.assertEqual(
+            [[a // SR for g in lane for a, b in g] for lane in lanes],
+            [[0, 120, 240], [60, 180]],
+        )
+        with self.assertRaises(ValueError):
+            plan(0, 60, 1, 1)
+
+    def test_partial_wav(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = (Path(tmp) / n for n in ("i.wav", "o.wav"))
+            pcm = np.arange(321, dtype="<i2").tobytes()
+            with wave.open(str(src), "wb") as w:
+                w.setparams((1, 2, SR, 0, "NONE", ""))
+                w.writeframes(pcm)
+            copy_audio(src, dst, 123, 319)
+            with wave.open(str(dst), "rb") as w:
+                self.assertEqual(w.getnframes(), 196)
+                self.assertEqual(w.readframes(500), pcm[246:638])
+            copy_windows(src, dst, [(0, 100), (220, 321)])
+            with wave.open(str(dst), "rb") as w:
+                self.assertEqual(w.getnframes(), 201)
+                self.assertEqual(w.readframes(500), pcm[:200] + pcm[440:])
+
+    def test_order_eos_and_fallback(self):
+        chunks = json.dumps(
+            [
+                {"offset": 0, "duration": 60, "segments": []},
+                {"offset": 60, "duration": 2.125, "segments": []},
+            ]
+        )
+        log = """
+[mt I] CPU threads: 4
+[mt I] backend: CPU
+CPU_RESULT chunk=1 eos=1 generated=0 enc=110ms prefill=200ms
+CPU_RESULT chunk=0 eos=1 generated=23 enc=210ms prefill=300ms
+PROFILE_BATCH_SUMMARY avg_active=1.00 decode_time=123.4ms
+PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
+"""
+        args = SimpleNamespace(
+            slots=2,
+            kv="f16",
+            amx=False,
+            repack=False,
+            int8_encoder=False,
+            amx_encoder=None,
+            amx_prefill=None,
+            simulate_amx=False,
+            amx_attn=False,
+            head_attn=False,
+            chunk_sec=60,
+            threads=4,
+        )
+
+        def parse(text):
+            return parse_run(
+                text,
+                chunks,
+                [(120 * SR, 180 * SR), (240 * SR, int(242.125 * SR))],
+                args,
+            )
+
+        parsed, stats = parse(log)
+        self.assertEqual([c["offset"] for c in parsed], [120, 240])
+        self.assertEqual(stats["input_offsets_s"], [120, 240])
+        self.assertAlmostEqual(stats["duration"], 62.125)
+        self.assertEqual([c["generated"] for c in parsed], [23, 0])
+        self.assertAlmostEqual(stats["decode_s"], 0.1234)
+        for src, dst in (
+            ("threads: 4", "threads: 8"),
+            ("backend: CPU", "backend: CUDA"),
+        ):
+            with self.assertRaises(RuntimeError):
+                parse(log.replace(src, dst))
+        for bad in ("eos=0", "slots=1", "chunk=0"):
+            key = {"eos=0": "eos=1", "slots=1": "slots=2", "chunk=0": "chunk=1"}[bad]
+            with self.assertRaises(RuntimeError):
+                parse(log.replace(key, bad))
+        args.repack = True
+        with self.assertRaises(RuntimeError):
+            parse(log)
+
+        args.repack = False
+        args.int8_encoder = True
+        integer_log = log + "INT8_ENCODER matrices=96 mode=W7A8"
+        self.assertEqual(parse(integer_log)[1]["int8_encoder_matrices"], 96)
+        for incomplete in (
+            log,
+            integer_log.replace("96", "95"),
+            integer_log.replace("W7A8", "Q8"),
+        ):
+            with self.assertRaises(RuntimeError):
+                parse(incomplete)
+        args.int8_encoder = False
+        with self.assertRaises(RuntimeError):
+            parse(integer_log)
+        args.head_attn = True
+        with self.assertRaises(RuntimeError):
+            parse(log)
+        self.assertTrue(
+            parse(log + "CPU_HEAD_ATTN heads=16 frames=1500")[1]["head_attn"]
+        )
+        args.head_attn = False
+        args.amx_attn = True
+        attn = "AMX_ATTN engine=hardware type=bf16 heads=1152"
+        self.assertEqual(parse(log + attn)[1]["amx_attention_heads"], 1152)
+        for bad in (
+            log,
+            log + attn.replace("1152", "768"),
+            log + attn.replace("hardware", "simulation"),
+        ):
+            with self.assertRaises(RuntimeError):
+                parse(bad)
+        args.amx_attn = False
+        args.amx = True
+        with self.assertRaises(RuntimeError):
+            parse(log + "CPU_REPACK matrices=113")
+        self.assertEqual(parse(log + "AMX matrices=209")[1]["packed_matrices"], 209)
+
+    def test_linking_and_absolute_time(self):
+        seg = {"start": 0.25, "end": 1.4, "speaker": "S01", "text": "甲"}
+        chunks = [{"offset": i, "duration": 1.0, "segments": [seg]} for i in (0, 1)]
+        raw, flags = merge(chunks, None)
+        self.assertEqual(flags["bad_timestamps"], 2)
+        self.assertNotEqual(raw[0]["speaker"], raw[1]["speaker"])
+        linked, flags = merge(chunks, [{"S01": "S02"}] * 2)
+        self.assertEqual(linked[0]["speaker"], linked[1]["speaker"])
+        self.assertEqual((linked[1]["start"], linked[1]["end"]), (1.25, 2.0))
+        self.assertEqual(linked[1]["local_speaker"], "S01")
+
+    def test_timestamp_audit(self):
+        seg = {"speaker": "S01", "start": 0.2, "end": 3, "text": "跨界"}
+        warnings = []
+        chunks = [
+            {
+                "offset": 60,
+                "duration": 2,
+                "segments": [seg, dict(seg, start=2.1, text="越界")],
+            }
+        ]
+        linked, counts = merge(chunks, None, warnings)
+        self.assertEqual((len(linked), counts["bad_timestamps"]), (1, 2))
+        self.assertEqual([w["action"] for w in warnings], ["clipped", "dropped"])
+        self.assertEqual(warnings[1]["text"], "越界")
+
+    def test_clean_windows_and_mel(self):
+        signal = np.arange(4 * SR, dtype=np.int16)
+        cleaned = clean_audio(signal, {"a": [(0, 4)], "b": [(1, 2)]}, "a")
+        self.assertEqual(len(cleaned), round(2.8 * SR))
+        w = next(windows(cleaned))
+        self.assertEqual(w.shape, (WIN,))
+        x = fbank(w)
+        self.assertEqual(x.shape, (1, 1, 300, 80))
+        self.assertTrue(np.isfinite(x).all())
+        self.assertLess(np.max(np.abs(x.mean(axis=2))), 1e-4)
+
+    def test_cluster_ignores_local_id_changes(self):
+        a, b = np.eye(2)
+        links = cluster([{"1": (a, 7), "2": (b, 6)}, {}, {"1": (b, 2), "2": (a, 9)}])
+        self.assertEqual(links[0]["1"], links[2]["2"])
+        self.assertNotEqual(links[0]["1"], links[2]["1"])
+        self.assertEqual(links[1], {})
+        self.assertEqual(cluster([{}]), [{}])
+
+    def test_parallel_speaker_windows_keep_order(self):
+        class Fake(CamPlus):
+            def __init__(self):
+                pass
+
+            def extract(self, pcm, segments):
+                # The first sample encodes which synthetic speaker is active.
+                return {segments[0]["speaker"]: (np.eye(2)[pcm[0]], 6)}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "speakers.wav"
+            with wave.open(str(src), "wb") as w:
+                w.setparams((1, 2, SR, 0, "NONE", ""))
+                w.writeframes(
+                    np.repeat(np.array([0, 1, 1, 0, 0], dtype="<i2"), SR).tobytes()
+                )
+            chunks = [
+                {"offset": i, "duration": 1, "segments": [{"speaker": "A"}]}
+                for i in range(5)
+            ]
+            baseline = Fake().link(src, chunks, mode="offline")
+            self.assertEqual(
+                baseline, Fake().link(src, chunks, mode="offline", workers=3)
+            )
+            self.assertEqual(baseline[0], baseline[4])
+            self.assertNotEqual(baseline[0], baseline[1])
+
+    @unittest.skipUnless(
+        find_spec("rapidfuzz") and find_spec("scipy"), "Scoring extras required"
+    )
+    def test_textgrid_quotes_and_clipping(self):
+        from score import read_reference
+
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work, "example.TextGrid")
+            path.write_text(
+                'item []:\n    item [1]:\n        name = "S""1"\n'
+                '        xmin = 0\n        xmax = 1\n        text = ""\n'
+                '        xmin = 1\n        xmax = 2\n        text = """Start"" middle ""end"""\n'
+                '        xmin = 2\n        xmax = 3\n        text = "next"\n'
+            )
+            self.assertEqual(
+                read_reference(path, 1.5),
+                [
+                    {
+                        "speaker": 'S"1',
+                        "start": 1.0,
+                        "end": 1.5,
+                        "text": '"Start" middle "end"',
+                    }
+                ],
+            )
+            self.assertEqual(len(read_reference(path, 3)), 2)
+
+    @unittest.skipUnless(
+        find_spec("rapidfuzz") and find_spec("scipy"), "Scoring extras required"
+    )
+    def test_scores_overlap_and_missing_speaker(self):
+        from score import rates, score
+
+        ref = [
+            {"start": 0, "end": 2, "speaker": "A", "text": "甲A"},
+            {"start": 1, "end": 3, "speaker": "B", "text": "乙"},
+        ]
+        renamed = [dict(ref[0], speaker="Y"), dict(ref[1], speaker="X")]
+        self.assertEqual(rates([score(ref, renamed)]), {"cer": 0, "cpcer": 0, "der": 0})
+        self.assertEqual(
+            rates([score(ref, renamed[:1])]),
+            {"cer": 33.333, "cpcer": 33.333, "der": 50},
+        )
+        self.assertEqual(
+            rates([score(ref, [])]), {"cer": 100, "cpcer": 100, "der": 100}
+        )
+        merged = [dict(s, speaker="A") for s in ref]
+        self.assertGreater(rates([score(ref, merged)])["cpcer"], 0)
+        self.assertEqual(rates([score(ref, merged)])["cer"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

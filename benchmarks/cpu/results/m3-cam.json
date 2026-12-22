@@ -1,0 +1,122 @@
+[
+  {
+    "trial": 1,
+    "cam_workers": 4,
+    "cam_threads": 1,
+    "seconds": 5.6427,
+    "same_mapping": true,
+    "cer": 20.412,
+    "cpcer": 19.538,
+    "der": 12.173
+  },
+  {
+    "trial": 1,
+    "cam_workers": 1,
+    "cam_threads": 2,
+    "seconds": 10.4413,
+    "same_mapping": true,
+    "cer": 20.412,
+    "cpcer": 19.538,
+    "der": 12.173
+  },
+  {
+    "trial": 1,
+    "cam_workers": 2,
+    "cam_threads": 1,
+    "seconds": 9.627,
+    "same_mapping": true,
+    "cer": 20.412,
+    "cpcer": 19.538,
+    "der": 12.173
+  },
+  {
+    "trial": 1,
+    "cam_workers": 8,
+    "cam_threads": 1,
+    "seconds": 3.3384,
+    "same_mapping": true,
+    "cer": 20.412,
+    "cpcer": 19.538,
+    "der": 12.173
+  },
+  {
+    "trial": 2,
+    "cam_workers": 8,
+    "cam_threads": 1,
+    "seconds": 3.3407,
+    "same_mapping": true,
+    "cer": 20.412,
+    "cpcer": 19.538,
+    "der": 12.173
+  },
+  {
+    "trial": 2,
+    "cam_workers": 4,
+    "cam_threads": 1,
+    "seconds": 5.6165,
+    "same_mapping": true,
+    "cer": 20.412,
+    "cpcer": 19.538,
+    "der": 12.173
+  },
+  {
+    "trial": 2,
+    "cam_workers": 1,
+    "cam_threads": 2,
+    "seconds": 10.4379,
+    "same_mapping": true,
+    "cer": 20.412,
+    "cpcer": 19.538,
+    "der": 12.173
+  },
+  {
+    "trial": 2,
+    "cam_workers": 2,
+    "cam_threads": 1,
+    "seconds": 9.656,
+    "same_mapping": true,
+    "cer": 20.412,
+    "cpcer": 19.538,
+    "der": 12.173
+  },
+  {
+    "trial": 3,
+    "cam_workers": 4,
+    "cam_threads": 1,
+    "seconds": 5.6121,
+    "same_mapping": true,
+    "cer": 20.412,
+    "cpcer": 19.538,
+    "der": 12.173
+  },
+  {
+    "trial": 3,
+    "cam_workers": 8,
+    "cam_threads": 1,
+    "seconds": 3.3333,
+    "same_mapping": true,
+    "cer": 20.412,
+    "cpcer": 19.538,
+    "der": 12.173
+  },
+  {
+    "trial": 3,
+    "cam_workers": 2,
+    "cam_threads": 1,
+    "seconds": 9.6521,
+    "same_mapping": true,
+    "cer": 20.412,
+    "cpcer": 19.538,
+    "der": 12.173
+  },
+  {
+    "trial": 3,
+    "cam_workers": 1,
+    "cam_threads": 2,
+    "seconds": 10.4417,
+    "same_mapping": true,
+    "cer": 20.412,
+    "cpcer": 19.538,
+    "der": 12.173
+  }
+]

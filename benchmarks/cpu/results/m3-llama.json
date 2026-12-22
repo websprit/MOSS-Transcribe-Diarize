@@ -1,0 +1,222 @@
+{
+  "source": "ggml-org/llama.cpp",
+  "commit": "51f311e057723b7454d0ebe20f545a1a2c4db6b2",
+  "model": "Qwen/Qwen1.5-0.5B-Chat-GGUF",
+  "revision": "cfab082d2fef4a8736ef384dc764c2fb6887f387",
+  "sha256": "92916b71d32f5afea48fb7383e3b48c5b1c111f5a59f0b83c764ea1d07fe1a3a",
+  "compiler": "Apple clang 21.0.0",
+  "options": {
+    "GGML_METAL": false,
+    "GGML_ACCELERATE": false,
+    "GGML_BLAS": false,
+    "GGML_CUDA": false,
+    "GGML_OPENMP": false,
+    "GGML_NATIVE": true
+  },
+  "measurements": [
+    {
+      "cpu_info": "Apple M3 Max",
+      "backends": "CPU",
+      "model_filename": "qwen1_5-0_5b-chat-q4_k_m.gguf",
+      "model_type": "qwen2 0.5B Q4_K - Medium",
+      "model_size": 401210368,
+      "model_n_params": 619570176,
+      "n_threads": 8,
+      "flash_attn": true,
+      "n_gpu_layers": 0,
+      "n_ubatch": 512,
+      "n_batch": 2048,
+      "type_k": "f16",
+      "type_v": "f16",
+      "n_prompt": 1024,
+      "n_gen": 0,
+      "poll": 50,
+      "avg_ts": 775.15195,
+      "stddev_ts": 3.860585,
+      "samples_ns": [
+        1318112250,
+        1311496208,
+        1321586209,
+        1327458208,
+        1326634500
+      ],
+      "samples_ts": [
+        776.869,
+        780.788,
+        774.826,
+        771.399,
+        771.878
+      ]
+    },
+    {
+      "cpu_info": "Apple M3 Max",
+      "backends": "CPU",
+      "model_filename": "qwen1_5-0_5b-chat-q4_k_m.gguf",
+      "model_type": "qwen2 0.5B Q4_K - Medium",
+      "model_size": 401210368,
+      "model_n_params": 619570176,
+      "n_threads": 8,
+      "flash_attn": true,
+      "n_gpu_layers": 0,
+      "n_ubatch": 512,
+      "n_batch": 2048,
+      "type_k": "f16",
+      "type_v": "f16",
+      "n_prompt": 0,
+      "n_gen": 1024,
+      "poll": 50,
+      "avg_ts": 232.774115,
+      "stddev_ts": 1.574282,
+      "samples_ns": [
+        4401067458,
+        4397816166,
+        4408127500,
+        4435873250,
+        4353490875
+      ],
+      "samples_ts": [
+        232.671,
+        232.843,
+        232.298,
+        230.845,
+        235.214
+      ]
+    },
+    {
+      "cpu_info": "Apple M3 Max",
+      "backends": "CPU",
+      "model_filename": "qwen1_5-0_5b-chat-q4_k_m.gguf",
+      "model_type": "qwen2 0.5B Q4_K - Medium",
+      "model_size": 401210368,
+      "model_n_params": 619570176,
+      "n_threads": 4,
+      "flash_attn": true,
+      "n_gpu_layers": 0,
+      "n_ubatch": 512,
+      "n_batch": 2048,
+      "type_k": "f16",
+      "type_v": "f16",
+      "n_prompt": 1024,
+      "n_gen": 0,
+      "poll": 50,
+      "avg_ts": 412.079637,
+      "stddev_ts": 0.476315,
+      "samples_ns": [
+        2481982875,
+        2484146125,
+        2485094208,
+        2483884084,
+        2489688833
+      ],
+      "samples_ts": [
+        412.573,
+        412.214,
+        412.057,
+        412.258,
+        411.296
+      ]
+    },
+    {
+      "cpu_info": "Apple M3 Max",
+      "backends": "CPU",
+      "model_filename": "qwen1_5-0_5b-chat-q4_k_m.gguf",
+      "model_type": "qwen2 0.5B Q4_K - Medium",
+      "model_size": 401210368,
+      "model_n_params": 619570176,
+      "n_threads": 4,
+      "flash_attn": true,
+      "n_gpu_layers": 0,
+      "n_ubatch": 512,
+      "n_batch": 2048,
+      "type_k": "f16",
+      "type_v": "f16",
+      "n_prompt": 0,
+      "n_gen": 1024,
+      "poll": 50,
+      "avg_ts": 171.038853,
+      "stddev_ts": 0.938613,
+      "samples_ns": [
+        6044147667,
+        5983755875,
+        5977214292,
+        5960408458,
+        5969918292
+      ],
+      "samples_ts": [
+        169.42,
+        171.13,
+        171.317,
+        171.8,
+        171.527
+      ]
+    },
+    {
+      "cpu_info": "Apple M3 Max",
+      "backends": "CPU",
+      "model_filename": "qwen1_5-0_5b-chat-q4_k_m.gguf",
+      "model_type": "qwen2 0.5B Q4_K - Medium",
+      "model_size": 401210368,
+      "model_n_params": 619570176,
+      "n_threads": 12,
+      "flash_attn": true,
+      "n_gpu_layers": 0,
+      "n_ubatch": 512,
+      "n_batch": 2048,
+      "type_k": "f16",
+      "type_v": "f16",
+      "n_prompt": 1024,
+      "n_gen": 0,
+      "poll": 50,
+      "avg_ts": 1042.144278,
+      "stddev_ts": 10.088363,
+      "samples_ns": [
+        970964334,
+        978744333,
+        995743250,
+        979641459,
+        988223042
+      ],
+      "samples_ts": [
+        1054.62,
+        1046.24,
+        1028.38,
+        1045.28,
+        1036.2
+      ]
+    },
+    {
+      "cpu_info": "Apple M3 Max",
+      "backends": "CPU",
+      "model_filename": "qwen1_5-0_5b-chat-q4_k_m.gguf",
+      "model_type": "qwen2 0.5B Q4_K - Medium",
+      "model_size": 401210368,
+      "model_n_params": 619570176,
+      "n_threads": 12,
+      "flash_attn": true,
+      "n_gpu_layers": 0,
+      "n_ubatch": 512,
+      "n_batch": 2048,
+      "type_k": "f16",
+      "type_v": "f16",
+      "n_prompt": 0,
+      "n_gen": 1024,
+      "poll": 50,
+      "avg_ts": 186.502435,
+      "stddev_ts": 11.17082,
+      "samples_ns": [
+        5436563667,
+        5376285833,
+        5336044125,
+        6132944666,
+        5256072500
+      ],
+      "samples_ts": [
+        188.354,
+        190.466,
+        191.902,
+        166.967,
+        194.822
+      ]
+    }
+  ]
+}

@@ -1,0 +1,31 @@
+--- a/src/arch/moss/model.cpp
++++ b/src/arch/moss/model.cpp
+@@ -484,9 +484 @@
+-    auto * cm = static_cast<MossModel *>(model);
+-    {
+-        ggml_type kv_type = (cc->kv_type == TRANSCRIBE_KV_TYPE_F32) ? GGML_TYPE_F32 : GGML_TYPE_F16;
+-        if (!transcribe::causal_lm::kv_init(cc->kv_cache, cm->plan.primary, /*n_ctx=*/2048, cm->hparams.dec_n_kv_heads,
+-                                            cm->hparams.dec_head_dim, cm->hparams.dec_n_layers, kv_type)) {
+-            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "moss init_context: KV cache allocation failed");
+-            return TRANSCRIBE_ERR_OOM;
+-        }
+-    }
++    // Single-file benchmark. Allocate on first run with the actual prompt and context cap.
+@@ -854,0 +847,2 @@
++    std::fprintf(stderr, "MOSS_AUDIO mel_ms=%.3f encode_ms=%.3f audio_tokens=%d\n",
++                 cc->t_mel_us / 1e3, cc->t_encode_us / 1e3, T_enc);
+@@ -1009,0 +1004,3 @@
++    const int64_t steps_begin = ggml_time_us();
++    std::fprintf(stderr, "MOSS_PREFILL ms=%.3f prompt_tokens=%d capacity=%d\n",
++                 (steps_begin - t_dec_start) / 1e3, T_prompt, cc->kv_cache.n_ctx);
+@@ -1083 +1080,5 @@
+-        const int steps_done = static_cast<int>(generated_ids.size());  // == n produced before this step's token
++        const int steps_done = static_cast<int>(generated_ids.size());
++        if (steps_done == 1 || steps_done == 5 || steps_done % 50 == 0) {
++            std::fprintf(stderr, "MOSS_STEP steps=%d elapsed_ms=%.3f\n", steps_done,
++                         (ggml_time_us() - steps_begin) / 1e3);
++        }  // == n produced before this step's token
+@@ -1110,0 +1112,3 @@
++    std::fprintf(stderr, "MOSS_DECODE steps=%d ms=%.3f eos=%d repeated=%d\n",
++                 (int) generated_ids.size()-1, (ggml_time_us() - steps_begin) / 1e3,
++                 (int) (next_tok == eos_id), (int) repeating);

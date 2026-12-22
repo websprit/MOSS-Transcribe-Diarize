@@ -1,0 +1,21 @@
+#!/bin/busybox sh
+/bin/busybox mount -t devtmpfs dev /dev
+exec >/dev/ttyS0 2>&1
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sys /sys
+bb=/bin/busybox
+echo "BEGIN MOSS AMX"
+/bin/busybox uname -a
+$bb grep -m1 '^model name' /proc/cpuinfo
+$bb grep -m1 '^flags' /proc/cpuinfo
+$bb grep XCOMP /proc/cpuinfo || :
+res=0
+for f in /test/*;do
+  [ -x "$f" ] || continue
+  echo "running $f"
+  "$f" --full || res=$?
+  echo "result $res"
+done
+echo "END MOSS AMX rc=$res"
+$bb poweroff -f
+$bb sleep 30

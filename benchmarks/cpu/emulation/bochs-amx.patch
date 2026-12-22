@@ -1,0 +1,126 @@
+diff --git a/bochs/cpu/avx/amx.cc b/bochs/cpu/avx/amx.cc
+index 8b26a1c..3e23999 100644
+--- a/bochs/cpu/avx/amx.cc
++++ b/bochs/cpu/avx/amx.cc
+@@ -121,0 +122,5 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::LDTILECFG(bxInstruction_c *i)
++  if (BX_CPU_THIS_PTR msr.amx_xfd & BX_XCR0_XTILEDATA_MASK) {
++    BX_CPU_THIS_PTR msr.amx_xfd_err = BX_XCR0_XTILEDATA_MASK;
++    BX_INFO(("AMX first-use XFD #NM"));
++    exception(BX_NM_EXCEPTION, 0);
++  }
+@@ -147,0 +153,5 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::TILELOADD_TnnnMdq(bxInstruction_c *i)
++  if (BX_CPU_THIS_PTR msr.amx_xfd & BX_XCR0_XTILEDATA_MASK) {
++    BX_CPU_THIS_PTR msr.amx_xfd_err = BX_XCR0_XTILEDATA_MASK;
++    BX_INFO(("AMX first-use XFD #NM"));
++    exception(BX_NM_EXCEPTION, 0);
++  }
+@@ -198,0 +209,5 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::TILESTORED_MdqTnnn(bxInstruction_c *i)
++  if (BX_CPU_THIS_PTR msr.amx_xfd & BX_XCR0_XTILEDATA_MASK) {
++    BX_CPU_THIS_PTR msr.amx_xfd_err = BX_XCR0_XTILEDATA_MASK;
++    BX_INFO(("AMX first-use XFD #NM"));
++    exception(BX_NM_EXCEPTION, 0);
++  }
+@@ -240,0 +256,5 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::TILEZERO_Tnnn(bxInstruction_c *i)
++  if (BX_CPU_THIS_PTR msr.amx_xfd & BX_XCR0_XTILEDATA_MASK) {
++    BX_CPU_THIS_PTR msr.amx_xfd_err = BX_XCR0_XTILEDATA_MASK;
++    BX_INFO(("AMX first-use XFD #NM"));
++    exception(BX_NM_EXCEPTION, 0);
++  }
+@@ -351,4 +371,4 @@ BX_CPP_INLINE Bit32u DPBDSS(Bit32u x, Bit32u y)
+-  Bit32s p0dword = Bit32s(xbyte[0]) * Bit32s(ybyte[0]);
+-  Bit32s p1dword = Bit32s(xbyte[1]) * Bit32s(ybyte[1]);
+-  Bit32s p2dword = Bit32s(xbyte[2]) * Bit32s(ybyte[2]);
+-  Bit32s p3dword = Bit32s(xbyte[3]) * Bit32s(ybyte[3]);
++  Bit32s p0dword = Bit32s(Bit8s(xbyte[0])) * Bit32s(Bit8s(ybyte[0]));
++  Bit32s p1dword = Bit32s(Bit8s(xbyte[1])) * Bit32s(Bit8s(ybyte[1]));
++  Bit32s p2dword = Bit32s(Bit8s(xbyte[2])) * Bit32s(Bit8s(ybyte[2]));
++  Bit32s p3dword = Bit32s(Bit8s(xbyte[3])) * Bit32s(Bit8s(ybyte[3]));
+@@ -364,4 +384,4 @@ BX_CPP_INLINE Bit32u DPBDSU(Bit32u x, Bit32u y)
+-  Bit32s p0dword = Bit32s(xbyte[0]) * Bit32u(ybyte[0]);
+-  Bit32s p1dword = Bit32s(xbyte[1]) * Bit32u(ybyte[1]);
+-  Bit32s p2dword = Bit32s(xbyte[2]) * Bit32u(ybyte[2]);
+-  Bit32s p3dword = Bit32s(xbyte[3]) * Bit32u(ybyte[3]);
++  Bit32s p0dword = Bit32s(Bit8s(xbyte[0])) * Bit32u(ybyte[0]);
++  Bit32s p1dword = Bit32s(Bit8s(xbyte[1])) * Bit32u(ybyte[1]);
++  Bit32s p2dword = Bit32s(Bit8s(xbyte[2])) * Bit32u(ybyte[2]);
++  Bit32s p3dword = Bit32s(Bit8s(xbyte[3])) * Bit32u(ybyte[3]);
+@@ -377,4 +397,4 @@ BX_CPP_INLINE Bit32u DPBDUS(Bit32u x, Bit32u y)
+-  Bit32s p0dword = Bit32u(xbyte[0]) * Bit32s(ybyte[0]);
+-  Bit32s p1dword = Bit32u(xbyte[1]) * Bit32s(ybyte[1]);
+-  Bit32s p2dword = Bit32u(xbyte[2]) * Bit32s(ybyte[2]);
+-  Bit32s p3dword = Bit32u(xbyte[3]) * Bit32s(ybyte[3]);
++  Bit32s p0dword = Bit32u(xbyte[0]) * Bit32s(Bit8s(ybyte[0]));
++  Bit32s p1dword = Bit32u(xbyte[1]) * Bit32s(Bit8s(ybyte[1]));
++  Bit32s p2dword = Bit32u(xbyte[2]) * Bit32s(Bit8s(ybyte[2]));
++  Bit32s p3dword = Bit32u(xbyte[3]) * Bit32s(Bit8s(ybyte[3]));
+@@ -399,0 +420,5 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::TDPBSSD_TnnnTrmTreg(bxInstruction_c *i)
++  if (BX_CPU_THIS_PTR msr.amx_xfd & BX_XCR0_XTILEDATA_MASK) {
++    BX_CPU_THIS_PTR msr.amx_xfd_err = BX_XCR0_XTILEDATA_MASK;
++    BX_INFO(("AMX first-use XFD #NM"));
++    exception(BX_NM_EXCEPTION, 0);
++  }
+@@ -432,0 +458,5 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::TDPBSUD_TnnnTrmTreg(bxInstruction_c *i)
++  if (BX_CPU_THIS_PTR msr.amx_xfd & BX_XCR0_XTILEDATA_MASK) {
++    BX_CPU_THIS_PTR msr.amx_xfd_err = BX_XCR0_XTILEDATA_MASK;
++    BX_INFO(("AMX first-use XFD #NM"));
++    exception(BX_NM_EXCEPTION, 0);
++  }
+@@ -465,0 +496,5 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::TDPBUSD_TnnnTrmTreg(bxInstruction_c *i)
++  if (BX_CPU_THIS_PTR msr.amx_xfd & BX_XCR0_XTILEDATA_MASK) {
++    BX_CPU_THIS_PTR msr.amx_xfd_err = BX_XCR0_XTILEDATA_MASK;
++    BX_INFO(("AMX first-use XFD #NM"));
++    exception(BX_NM_EXCEPTION, 0);
++  }
+@@ -498,0 +534,5 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::TDPBUUD_TnnnTrmTreg(bxInstruction_c *i)
++  if (BX_CPU_THIS_PTR msr.amx_xfd & BX_XCR0_XTILEDATA_MASK) {
++    BX_CPU_THIS_PTR msr.amx_xfd_err = BX_XCR0_XTILEDATA_MASK;
++    BX_INFO(("AMX first-use XFD #NM"));
++    exception(BX_NM_EXCEPTION, 0);
++  }
+@@ -538,0 +579,5 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::TDPBF16PS_TnnnTrmTreg(bxInstruction_c *i)
++  if (BX_CPU_THIS_PTR msr.amx_xfd & BX_XCR0_XTILEDATA_MASK) {
++    BX_CPU_THIS_PTR msr.amx_xfd_err = BX_XCR0_XTILEDATA_MASK;
++    BX_INFO(("AMX first-use XFD #NM"));
++    exception(BX_NM_EXCEPTION, 0);
++  }
+diff --git a/bochs/cpu/cpu.h b/bochs/cpu/cpu.h
+index 5013c20..a0636ae 100644
+--- a/bochs/cpu/cpu.h
++++ b/bochs/cpu/cpu.h
+@@ -716,0 +717,3 @@ typedef struct
++#if BX_SUPPORT_AMX
++  Bit64u amx_xfd, amx_xfd_err;
++#endif
+diff --git a/bochs/cpu/cpuid.cc b/bochs/cpu/cpuid.cc
+index 48f632e..a476c41 100644
+--- a/bochs/cpu/cpuid.cc
++++ b/bochs/cpu/cpuid.cc
+@@ -1486,0 +1487,3 @@ unsigned bx_cpuid_t::get_std_cpuid_xsave_leaf(Bit32u subfunction, cpuid_function
++#if BX_SUPPORT_AMX
++    if (is_cpu_extension_supported(BX_ISA_AMX)) leaf->eax |= (1<<4);
++#endif
+diff --git a/bochs/cpu/crregs.cc b/bochs/cpu/crregs.cc
+index 127fb5f..3dc1c6c 100644
+--- a/bochs/cpu/crregs.cc
++++ b/bochs/cpu/crregs.cc
+@@ -1968 +1968 @@ void BX_CPU_C::xsave_xrestor_init(void)
+-    xsave_restore[xcr0_t::BX_XCR0_XTILEDATA_BIT].attr   = BX_XSAVE_ALIGN64;
++    xsave_restore[xcr0_t::BX_XCR0_XTILEDATA_BIT].attr   = BX_XSAVE_ALIGN64 | BX_XSAVE_XFD_SUPPORT;
+diff --git a/bochs/cpu/init.cc b/bochs/cpu/init.cc
+index fe08bf9..409d1de 100644
+--- a/bochs/cpu/init.cc
++++ b/bochs/cpu/init.cc
+@@ -1159,0 +1160,4 @@ void BX_CPU_C::reset(unsigned source)
++#if BX_SUPPORT_AMX
++    BX_CPU_THIS_PTR msr.amx_xfd = 0;
++    BX_CPU_THIS_PTR msr.amx_xfd_err = 0;
++#endif
+diff --git a/bochs/cpu/msr.cc b/bochs/cpu/msr.cc
+index a4d2b3f..b219fdd 100644
+--- a/bochs/cpu/msr.cc
++++ b/bochs/cpu/msr.cc
+@@ -351,0 +352,4 @@ void BX_CPU_C::init_MSRs()
++#if BX_SUPPORT_AMX
++  BX_CPU_THIS_PTR msr_desc[BX_MSR_IA32_XFD] = new VarMSR("IA32_XFD", BX_ISA_AMX, &BX_CPU_THIS_PTR msr.amx_xfd, ~Bit64u(BX_XCR0_XTILEDATA_MASK));
++  BX_CPU_THIS_PTR msr_desc[BX_MSR_IA32_XFD_ERROR] = new VarMSR("IA32_XFD_ERR", BX_ISA_AMX, &BX_CPU_THIS_PTR msr.amx_xfd_err, ~Bit64u(BX_XCR0_XTILEDATA_MASK));
++#endif

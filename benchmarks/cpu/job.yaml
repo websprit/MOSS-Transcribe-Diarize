@@ -1,0 +1,76 @@
+# One offline measurement. Supply both PVCs and preload the image on the node.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: moss-cpu-
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: moss-cpu
+    spec:
+      nodeSelector:
+        kubernetes.io/arch: amd64
+        kubernetes.io/os: linux
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: transcribe
+          image: moss-cpu:8vcpu
+          imagePullPolicy: Never
+          env:
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+          args:
+            - sweep
+            - /input/meeting.wav
+            - --out
+            - /work/$(POD_UID)/bench
+            - --config
+            - 2x4x4
+            - --pin
+            - --smt
+            - --repeats
+            - "1"
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "8"
+              memory: 12Gi
+            limits:
+              cpu: "8"
+              memory: 12Gi
+          volumeMounts:
+            - name: input
+              mountPath: /input
+              readOnly: true
+            - name: results
+              mountPath: /work
+            - name: scratch
+              mountPath: /tmp
+      volumes:
+        - name: input
+          persistentVolumeClaim:
+            claimName: moss-benchmark-input
+            readOnly: true
+        - name: results
+          persistentVolumeClaim:
+            claimName: moss-benchmark-results
+        - name: scratch
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Gi

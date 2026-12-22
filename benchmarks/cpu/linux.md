@@ -1,0 +1,144 @@
+# MOSS 离线转写 · 8 vCPU / 32 GB
+
+目标是一条 60 分钟录音在 15 分钟内生成带时间戳和全场说话人编号的 JSON。需要 Linux amd64、Docker 和可用的 AVX2、FMA、F16C、SSE4.2 指令。镜像包含推理程序、混合量化模型、声纹模型及 Python 依赖，运行时不需要网络或 GPU。
+
+## 优先用离线包
+
+如果拿到的是 `moss-cpu-8vcpu-kit.tar.gz`，先解包。已有 `verify-8vcpu.sh` 和同目录镜像 tar 时可跳到校验这一步。
+
+```bash
+tar -xzf moss-cpu-8vcpu-kit.tar.gz
+cd moss-cpu-8vcpu-kit
+sha256sum -c SHA256SUMS
+
+# 一次 10 分钟标注录音初筛。首次按需载入本地镜像。
+bash verify-8vcpu.sh moss-cpu-sample/meeting.wav screen
+cat screen/bench/summary.csv
+cat screen/bench/stages.csv
+
+# 同一份录音对比不同解码并行度。数字依次是进程数、每进程线程数、每进程槽位数。
+bash verify-8vcpu.sh moss-cpu-sample/meeting.wav compare \
+  --config 1x4x4 --config 1x8x4 --config 2x4x4 --config 1x8x8
+```
+
+默认只跑一轮 `2x4x4`，60 秒连续分窗，编码器及适配器 Q8_0，解码器和词表 Q4_0，F16 KV，CPU 权重重排。声纹阶段在语音识别结束后启动 8 个单线程任务，按整场聚类。直接调用源码里的 `run.py` 和 `sweep.py` 时，须显式设置 `--cam-workers 8 --cam-threads 1` 才与镜像一致。
+
+10 分钟在 150 秒内完成才满足等比例预算。建议先复测 120 秒以内的配置，给业务音频和云机波动留约两成余量。改变内核会影响数值，选最快配置时一起看 CER、cpCER 和 DER。旁边有同名 `.TextGrid` 标注文件时，脚本会自动挂载并在计时后评分。录音、结果都只保存在本地。
+
+### Intel AMX 真机的优先测试
+
+先确认云厂商标称为 8 vCPU、32 GB，记录实际型号、每核线程数和可用内存。推荐先跑 AMX 自检，再用相同音频、相同二进制和相同线程布局分别测量各阶段。以下命令在解包目录中执行。每条命令都使用新的输出目录。
+
+```bash
+lscpu | grep -Ei 'model name|thread|core|socket|amx'
+bash verify-8vcpu.sh --check-amx
+bash verify-8vcpu.sh --compare moss-cpu-sample/meeting.wav screen-amx
+cat screen-amx/compare/comparison.csv
+# 同一组矩阵配置，再独立测量 BF16 注意力
+bash verify-8vcpu.sh --compare moss-cpu-sample/meeting.wav attn-amx \
+  --mode int8-int8 --mode int8-bf16 --amx-attn
+# 以 int8-bf16 为例，比较 4 个物理核、8 个逻辑核和多进程
+bash verify-8vcpu.sh --compare moss-cpu-sample/meeting.wav topology \
+  --mode int8-bf16 --config 1x4x4 --config 1x8x4 --config 2x4x4 --config 1x8x8
+# 把模式和并行度换成前面实测且质量可接受的组合
+bash verify-8vcpu.sh --compare meeting.wav hour-amx \
+  --mode int8-bf16 --config 2x4x4 --repeats 3
+cat hour-amx/compare/comparison.csv
+```
+
+`--compare` 默认跑 `baseline`、`int8-off`、`int8-int8`、`int8-bf16`、`bf16-bf16`。第一项为重排后的 Q8/Q4 对照，其他名称的前后部分依次表示编码器和预填充，用 `off` 关闭某一阶段的专用内核。`int8g` 每 256 个输入通道独立缩放。自回归解码保留压缩权重。`--amx-attn` 只作用于对照组以外的配置，单独测注意力可运行 `bash verify-8vcpu.sh moss-cpu-sample/meeting.wav only-attn --amx-attn`。原始输出中 `runs[].amx_stages` 和 `amx_attention_heads` 提供执行计数。
+
+`hour_within_900s` 仅在 Linux x86 可见且允许 8 个逻辑 CPU、无已知更低配额、录音恰好 3,600 秒、启用跨窗声纹、没有丢段或未匹配片段时给出判断。它使用最慢一轮的时间。空值表示条件不齐，不能用它判定达标。仍需核对云实例规格、32 GB 内存、语音内容和说话人质量。比较结果仅含数值及运行模式，详细 JSON 包含会议原文。
+
+需要针对一个配置单独计时或更改预填充大小、KV 格式时，可直接使用 `bash verify-8vcpu.sh meeting.wav trial --amx-encoder int8 --amx-prefill bf16 --amx-attn --prefill 1024`。日志缺少任何指定阶段或出现仿真回退都会使运行失败。来宾 CPU 需要暴露 AMX-TILE、AMX-INT8、AMX-BF16、AVX-512 VNNI 和 BF16，并允许 Linux [动态启用 XTILEDATA](https://docs.kernel.org/arch/x86/xstate.html)。具体以自检结果为准。
+
+### 在同一台实例上测试编码优化
+
+```bash
+# 和上面的 screen 使用相同配置，仅切换编码器计算方式。
+bash verify-8vcpu.sh moss-cpu-sample/meeting.wav heads --head-attn
+bash verify-8vcpu.sh moss-cpu-sample/meeting.wav proj --int8-encoder
+bash verify-8vcpu.sh moss-cpu-sample/meeting.wav both --int8-encoder --head-attn
+
+# 仅在有 AMX 的 Linux Intel 机器验证。先确认 OS 已允许 tile 状态。
+bash verify-8vcpu.sh moss-cpu-sample/meeting.wav tiles --amx
+```
+
+- `--head-attn` 让每个任务独立计算完整的 Whisper 注意力头，复用整理好的 K、V 数据。保留 F16 K/V、F32 累加。浮点运算顺序有变化。该选项不修改语言模型的注意力。
+- `--int8-encoder` 把 Q8_0 编码器 96 个投影转为 W7A8，重新量化会影响文字、时间戳及说话人。避免与 `--amx` 同用。两个实验选项均默认关闭。日志不符合所请求的计算路径时，脚本会报错。
+- `--amx` 是独立的整模型对照选项，将支持的量化权重交给 ggml AMX INT8 后端。纯 Q8 文件在通用 x86 上可用 `--plain` 关闭重排。以 `MOSS_ISA=avx2 bash verify-8vcpu.sh ...` 可强制选 AVX2。默认自动检查来宾可见指令，满足 VNNI、BF16 等条件才选择 AVX-512 版。
+- `--schedule interleave` 可测试把相邻窗口交给不同进程。`--prefill 1024` 调整预填充块大小，`--bwin 2` 让编码器合算两块 30 秒输入。每次改变一个变量，观察耗时和质量。
+
+### 一小时验收
+
+使用单声道、16 kHz、PCM16 WAV。若从其他格式转换，单独记录 `ffmpeg -i meeting.m4a -ac 1 -ar 16000 -c:a pcm_s16le meeting.wav` 的时间。以下使用默认计算路径，按初筛结果替换配置和选项。
+
+```bash
+bash verify-8vcpu.sh meeting.wav full --config 2x4x4 --repeats 3
+cat full/bench/summary.csv
+cat full/bench/stages.csv
+```
+
+1. 确认 `plan.json` 的处理器、核心分组、内存、CPU 配额及命令，`translated_test` 必须为 false。脚本默认按拓扑绑核，物理核不够时才用 SMT 兄弟线程。无法获取拓扑时加 `--no-pin`，或用 `--cores 0,2,4,6,1,3,5,7` 手动指定顺序。该序列仅为示例。`--cpus 8` 限制累计 CPU 时间，机器的物理核数和内存上限需另行核对。
+2. 在 `summary.csv` 看 `audio_s=3600`、`max_s<=900` 和 `margin_s>=0`。计时包含 Python 启动、模型加载、分段、语音识别、声纹处理及 JSON 写盘。镜像载入、容器启动、上传、转码和排队另计。`--hourly-usd` 可填实际每机时美元单价，成本按中位墙钟折算。三轮足以初步观察波动，P95 需覆盖更多会议。
+3. `stages.csv` 按耗时最长的进程拆分编码、预填充、解码。`worker_gap_s` 反映收尾差距，`other_s` 为墙钟余量，含启动和 I/O。`measurements.jsonl` 还记录进程树 RSS 抽样、子进程 CPU 时间、主缺页、可读的来宾 steal 和 cgroup 限流时间。共享页可重复计入 RSS，抽样可能错过短峰值。cgroup 峰值涵盖该组整个生命周期，来宾计数可能含其他作业。
+4. 检查 `*.json` 的末段、空白窗、重复、人数、跨片段身份和 `timestamp_anomalies`。`dropped` 表示原始片段没有进入正常时间线。不同轮次 `unique_outputs` 大于 1 时检查输出差异。计时达标仍需检查质量。结果目录含转写原文，须妥善保管。
+
+### 一次检查多组结果
+
+离线包附带 `review.py`。在宿主机用 Python 3.9 或更新版本执行，不需要额外依赖。传入任意一组或多组上述目录。
+
+```bash
+python3 review.py screen both full > comparison.csv
+```
+
+`input_group` 对应参数的先后顺序，从 1 开始。每个配置占一行，`time_margin_s` 为按录音时长分配的预算减去最慢一轮的时间。核对以下信息后再判断是否适合业务。
+
+- `environment=x86_8_logical` 仅表示记录中是 Linux x86、系统可见 8 个逻辑处理器且未标记为转译。另核实实例规格、`guest_gib`、`allowed_cpus`、`quota_cpus`、`pin_groups` 和 `cgroup_limit_gib`。大机器设置 `--cpus 8` 仍然是大机器。`translation` 或 `other_platform` 只能作为验证参考。脚本不能独立识别所有虚拟化方式。
+- `full_3600s_with_speakers=True`、`target_minutes_per_hour=15`、`max_s<=900`、`time_margin_s>=0` 表示满足本次的输入时长和时间条件。确认配置质量时，先看所有轮次最坏的空窗、最长空白、重复、丢弃和未归并发言数，再检查实际录音和结果。`min_union_s` 是输出时间区间并集的最小长度，包含停顿的录音通常低于 3,600 秒。
+- 检查程序会校验分窗编号对应的时间、计时记录与发言列表摘要、目标轮数和 EOS 数。CSV 仅汇总配置和数值，省略文件路径、发言、声纹、摘要和主机名称。要比较不同机器，记录每个 `input_group` 对应的机器与输入。原始输出目录仍含会议内容。
+
+## 直接使用 Docker
+
+```bash
+docker load -i moss-cpu-8vcpu.tar
+mkdir -p results
+moss_cpu() {
+  docker run --rm --platform linux/amd64 --network none --read-only \
+    --cap-drop ALL --security-opt no-new-privileges \
+    --user "$(id -u):$(id -g)" --cpus 8 --tmpfs /tmp:rw,nosuid,size=1g \
+    -v "$PWD/meeting.wav:/input.wav:ro" -v "$PWD/results:/work" \
+    moss-cpu:8vcpu "$@"
+}
+moss_cpu run /input.wav --out /work/meeting.json
+moss_cpu sweep /input.wav --config 2x4x4 --pin --smt --repeats 3 --out /work/validation
+```
+
+上面两条可以单独使用。每次复测请指定新的输出目录。内核自检不需要音频文件。
+
+```bash
+docker run --rm --network none moss-cpu:8vcpu check-int8
+docker run --rm --network none moss-cpu:8vcpu kernel 4 9 > kernel.csv
+docker run --rm --network none moss-cpu:8vcpu kernel 4 3 --encoder \
+  --int8-encoder --head-attn > encoder.csv
+docker run --rm --network none moss-cpu:8vcpu kernel 4 3 --vocab > vocab.csv
+docker run --rm --network none moss-cpu:8vcpu check-amx --full
+docker run --rm --network none moss-cpu:8vcpu kernel 4 3 --amx-encoder int8 --amx-attn > encoder-amx.csv
+docker run --rm --network none moss-cpu:8vcpu kernel 4 3 --amx-prefill bf16 > prefill-amx.csv
+```
+
+最后三行仅适用于支持 AMX 的机器。`kernel` 默认模拟单个 Qwen3 投影。`--encoder` 模拟一个 30 秒输入对应的 Whisper 层，未计卷积、加载及语言模型。单层用时只能用于初筛。苹果电脑上的 amd64 转译用于验证功能，转译耗时不能代表原生 x86 性能。
+
+## 不使用容器
+
+若拥有解包后的 Linux 目录，可在 Debian 12 或兼容 glibc 环境使用 CPython 3.12 和目录内的 wheels。可执行文件须保留执行权限。
+
+```bash
+sha256sum -c SHA256SUMS
+python3.12 -m venv .venv
+.venv/bin/python -m pip install --only-binary=:all: --require-hashes \
+  --no-index --find-links=wheels -r requirements-linux.txt
+OPENBLAS_NUM_THREADS=1 .venv/bin/python launch.py run meeting.wav --out result.json
+```
+
+模型来自 [OpenMOSS 快照](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize/tree/10304d926740cf5a5cee05a268086e3265197910)，CAM++ 取自 [sherpa-onnx 发布页](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models)。CPU 程序基于 [LocalAI 190a569](https://github.com/localai-org/moss-transcribe.cpp/tree/190a569c13b4b247450f2fb3b2a431244e84833e) 和 [ggml eced84c](https://github.com/ggml-org/ggml/tree/eced84c86f8b012c752c016f7fe789adea168e1e)。本包供本地验证，模型、声纹、样本及依赖的对外分发权未作独立审查。

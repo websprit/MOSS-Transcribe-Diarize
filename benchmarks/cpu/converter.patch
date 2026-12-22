@@ -1,0 +1,60 @@
+--- a/scripts/convert_moss_transcribe_to_gguf.py
++++ b/scripts/convert_moss_transcribe_to_gguf.py
+@@ -5 +5 @@
+-Every tensor is stored contiguous, f32, in its native torch shape (NO transpose)
++Every tensor uses its native torch shape and optional linear quantization
+@@ -22 +21,0 @@
+-import torch
+@@ -24,3 +23,2 @@
+-from transformers import AutoConfig, WhisperFeatureExtractor
+-from tokenizers import Tokenizer
+-from safetensors.torch import load_file
++from model_config import read_config, as_float
++from safetensors.numpy import load_file
+@@ -70,0 +69,16 @@
++    # Retain native BF16 encoder and adaptor for CPUs with AVX-512 BF16.
++    if dtype == "bf16q4":
++        if name.startswith(("enc.blk.", "adaptor.")):
++            return gguf.GGMLQuantizationType.BF16
++        dtype = "q4_0"
++    # W8 encoder and adaptor. Decoder linears use W4. In h8 the tied
++    # embedding/output table also stays on W8.
++    if dtype in {"q8q4", "q8q4h8"}:
++        use_q4 = name.startswith("qwen3.blk.") or (
++            name == "token_embd.weight" and dtype == "q8q4"
++        )
++        dtype = "q4_0" if use_q4 else "q8_0"
++    if dtype == "q4_0":
++        if ggml_ne[0] % 32 != 0:
++            return None
++        return gguf.GGMLQuantizationType.Q4_0
+@@ -142 +156 @@
+-def add_tokenizer(w, tk, model_dir):
++def add_tokenizer(w, model_dir):
+@@ -151 +165 @@
+-    vocab = tk.get_vocab(with_added_tokens=True)  # token -> id
++    vocab = tj['model']['vocab']
+@@ -188,6 +202,2 @@
+-    # Digit token ids (parity with processor._get_digit_token_ids()).
+-    digits = []
+-    for d in "0123456789":
+-        ids = tk.encode(d, add_special_tokens=False).ids
+-        assert len(ids) == 1, f"digit {d!r} is not a single token: {ids}"
+-        digits.append(int(ids[0]))
++    # Each ASCII digit is a single vocabulary token on the pinned tokenizer.
++    digits = [int(vocab[d]) for d in "0123456789"]
+@@ -319 +329 @@
+-    ap.add_argument("--dtype", choices=["f32", "f16", "q8_0"], default="f32")
++    ap.add_argument("--dtype", choices=["f32", "f16", "q8_0", "q4_0", "q8q4", "q8q4h8", "bf16q4"], default="f32")
+@@ -322,2 +332 @@
+-    cfg = AutoConfig.from_pretrained(args.model_dir, trust_remote_code=True)
+-    fe = WhisperFeatureExtractor.from_pretrained(args.model_dir)
++    cfg, fe = read_config(args.model_dir)
+@@ -326 +334,0 @@
+-    tk = Tokenizer.from_file(os.path.join(args.model_dir, "tokenizer.json"))
+@@ -341 +349 @@
+-    add_tokenizer(w, tk, args.model_dir)
++    add_tokenizer(w, args.model_dir)
+@@ -353 +361 @@
+-        arr = np.ascontiguousarray(tensor.to(torch.float32).numpy())
++        arr = as_float(tensor)

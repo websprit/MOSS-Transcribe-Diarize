@@ -1,0 +1,27 @@
+sku,name,usd_per_h,catalog,unit
+B97385,Compute - Standard - E5 - Memory,0.002,Oracle/2026-12-10T17:15:23.037Z,Gigabytes Per Hour
+B97384,Compute - Standard - E5 - OCPU,0.03,Oracle/2026-12-10T17:15:23.037Z,OCPU Per Hour
+B111130,OCI - Compute - Standard - E6 - Memory,0.002,Oracle/2026-12-10T17:15:23.037Z,Gigabytes Per Hour
+B111129,OCI - Compute - Standard - E6 - OCPU,0.03,Oracle/2026-12-10T17:15:23.037Z,OCPU Per Hour
+6MV5XKZYPVXSQCN4,c7a.8xlarge,1.64224,AmazonEC2/us-east-1/20261222000154,Linux shared on-demand instance hour
+7RFUEP9XE7QPFUGE,c7i.8xlarge,1.428,AmazonEC2/us-east-1/20261222000154,Linux shared on-demand instance hour
+5PKRJNJJEJJQCWX9,c8a.16xlarge,3.44864,AmazonEC2/us-east-1/20261222000154,Linux shared on-demand instance hour
+6GGWGS33WHN6YBU4,c8a.8xlarge,1.72432,AmazonEC2/us-east-1/20261222000154,Linux shared on-demand instance hour
+24J2UH92RHSGPVQC,c8i.16xlarge,2.99872,AmazonEC2/us-east-1/20261222000154,Linux shared on-demand instance hour
+SBKA47AG7WSZNMTA,c8i.8xlarge,1.49936,AmazonEC2/us-east-1/20261222000154,Linux shared on-demand instance hour
+TPKUC6XYSUQ3VFK2,g6.xlarge,0.8048,AmazonEC2/us-east-1/20261222000154,Linux shared on-demand instance hour
+59FMQRRWRM5Q5MUC,m7a.2xlarge,0.46368,AmazonEC2/us-east-1/20261222000154,Linux shared on-demand instance hour
+99TZRNZAZSFRSS24,m7i.2xlarge,0.4032,AmazonEC2/us-east-1/20261222000154,Linux shared on-demand instance hour
+BY95SNXDTMA95ZCE,m8i.2xlarge,0.42336,AmazonEC2/us-east-1/20261222000154,Linux shared on-demand instance hour
+BYXGR4A2SXFB9S2G,c8i.4xlarge,0.74968,AmazonEC2/us-east-1/20261222000154,Linux shared on-demand instance hour
+GV77C84TXX3395TK,m8a.2xlarge,0.48688,AmazonEC2/us-east-1/20261222000154,Linux shared on-demand instance hour
+0b96fafc-e179-5795-9165-6607624029cd,Standard_D8as_v7,0.363,Azure/eastus/2026-12-22,Linux on-demand instance hour
+64c4efa0-6c70-5a59-93ea-f6e0edcc0777,Standard_D8as_v7 Spot,0.067954,Azure/eastus/2026-12-22,Linux Spot instance hour
+297209a5-d28b-537c-9336-92a0f4f50689,Standard_D8s_v6,0.403,Azure/eastus/2026-12-22,Linux on-demand instance hour
+581960c5-74c2-54b6-b30a-8e2840d62ee1,Standard_D8s_v6 Spot,0.084993,Azure/eastus/2026-12-22,Linux Spot instance hour
+bd0b85be-5072-585d-a241-87452bf67bfe,Standard_D8s_v7 Spot,0.097759,Azure/eastus/2026-12-22,Linux Spot instance hour
+d76beec6-1a96-585b-b523-c0db982abc50,Standard_D8s_v7,0.529,Azure/eastus/2026-12-22,Linux on-demand instance hour
+c54c365c-a3a0-5b51-86b8-7e460f0498d2,Standard_F8ads_v7,0.686,Azure/eastus/2026-12-22,Linux on-demand instance hour
+d026c609-f4ff-589b-9472-fc23168ca89a,Standard_F8ads_v7 Spot,0.128419,Azure/eastus/2026-12-22,Linux Spot instance hour
+2287ca6e-92bf-5847-a50a-68ed6a23c705,Standard_F8as_v6,0.546,Azure/eastus/2026-12-22,Linux on-demand instance hour
+3050f35c-c21c-521a-990b-23ac348c8787,Standard_F8as_v6 Spot,0.115097,Azure/eastus/2026-12-22,Linux Spot instance hour

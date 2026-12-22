@@ -1,0 +1,255 @@
+"""Audit a sweep locally. Export timing and integrity counts without speech data."""
+
+import argparse
+import csv
+import hashlib
+import itertools
+import json
+import math
+import re
+import statistics
+import sys
+from pathlib import Path
+
+
+def audit(meeting, measurement):
+    """Check the output against its measurement, then summarize timeline gaps."""
+    segments = meeting["segments"]
+    windows = meeting["windows"]
+    duration = measurement["audio_s"]
+    size = measurement["chunk_seconds"]
+    if not (math.isfinite(duration) and duration > 0 and size > 0):
+        raise ValueError("Invalid audio duration or window size")
+    if not (
+        len(windows)
+        == measurement["chunks"]
+        == measurement["complete_eos"]
+        == math.ceil(duration / size)
+    ):
+        raise ValueError("Incomplete set of windows")
+    for index, window in enumerate(windows):
+        start = size * index
+        if not (
+            math.isclose(window["offset"], start, abs_tol=1e-5)
+            and math.isclose(
+                window["duration"], min(size, duration - start), abs_tol=1e-4
+            )
+        ):
+            raise ValueError("Duplicate, missing or misplaced window")
+    digest = hashlib.sha256(
+        json.dumps(segments, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    if (
+        not segments
+        or len(segments) != measurement["segments"]
+        or digest != measurement["segments_sha256"]
+        or sum(w["generated"] for w in windows) != measurement["generated"]
+    ):
+        raise ValueError("Output does not match measurement")
+    # A single large error at a cut is more concerning than a few frame
+    # rounding errors. Use original times here, before the merge clipped them.
+    overshoot = None
+    if "timestamp_anomalies" in meeting:
+        anomalies = meeting["timestamp_anomalies"]
+        if (
+            len(anomalies) != measurement["bad_timestamps"]
+            or sum(w["action"] == "dropped" for w in anomalies)
+            != measurement["dropped_segments"]
+        ):
+            raise ValueError("Inconsistent anomaly counts")
+        overshoot = 0.0
+        for warning in anomalies:
+            i = warning["chunk"]
+            if not 0 <= i < len(windows):
+                raise ValueError("Unknown window in timestamp anomaly")
+            a, b = warning["original_start"], warning["original_end"]
+            if not (math.isfinite(a) and math.isfinite(b)):
+                raise ValueError("Invalid original timestamp")
+            overshoot = max(overshoot, -min(a, b), max(a, b) - windows[i]["duration"])
+    covered = end = gap = 0.0
+    for seg in sorted(segments, key=lambda s: s["start"]):
+        a, b = seg["start"], seg["end"]
+        if not 0 <= a < b <= duration + 1e-5:
+            raise ValueError("Segment outside the audio timeline")
+        gap = max(gap, a - end)
+        covered += max(0.0, b - max(a, end))
+        end = max(end, b)
+    lengths = (
+        sum(1 for _ in group)
+        for key, group in itertools.groupby(s["text"].strip() for s in segments)
+        if key
+    )
+    return {
+        "last_end_s": end,
+        "union_s": round(covered, 4),
+        "largest_gap_s": round(max(gap, duration - end), 4),
+        "timestamp_overshoot_s": round(overshoot, 4) if overshoot is not None else None,
+        "longest_exact_repeat": max(lengths, default=0),
+        "max_window_tokens": max(w["generated"] for w in windows),
+    }
+
+
+def machine(host):
+    """Separate the guest topology from a quota on a larger machine."""
+    cpus, memory = [], []
+    for limit in host.get("cgroup_v2_limits", []):
+        cpu = (limit.get("cpu.max") or "").split()
+        if len(cpu) == 2 and cpu[0].isdecimal() and int(cpu[1]) > 0:
+            cpus.append(int(cpu[0]) / int(cpu[1]))
+        mem = limit.get("memory.max") or ""
+        if mem.isdecimal():
+            memory.append(round(int(mem) / 2**30, 3))
+    total = re.search(r"MemTotal:\s+(\d+)\s+kB", host.get("memtotal") or "")
+    x86 = host["architecture"].lower() in ("x86_64", "amd64")
+    if host.get("translated_test"):
+        source = "translation"
+    elif not x86 or not host["platform"].startswith("Linux"):
+        source = "other_platform"
+    elif host.get("translated_test") is None:
+        source = "unverified"
+    elif host["logical_cpus"] != 8:
+        source = "x86_other_size"
+    else:
+        source = "x86_8_logical"
+    return {
+        "environment": source,
+        "guest_cpus": host.get("logical_cpus"),
+        "allowed_cpus": len(host.get("allowed_cpus", [])) or None,
+        "quota_cpus": min(cpus, default=None),
+        "guest_gib": round(int(total[1]) / 2**20, 2) if total else None,
+        "cgroup_limit_gib": min(memory, default=None),
+        **{
+            flag: flag in host["isa"] if "isa" in host else None
+            for flag in ("avx2", "avx512_vnni", "avx512_bf16", "amx_int8")
+        },
+    }
+
+
+def review(folder, number):
+    base = folder / "bench" if (folder / "bench").is_dir() else folder
+    plan = json.loads((base / "plan.json").read_text())
+    samples = {}
+    for line in (base / "measurements.jsonl").read_text().splitlines():
+        row = json.loads(line)
+        name, trial = row["config"], row["trial"]
+        if not re.fullmatch(r"[1-9]\d*x[1-9]\d*x[1-8]", name) or type(trial) is not int:
+            raise ValueError("Invalid run identifier")
+        if trial not in range(1, plan["repeats"] + 1) or (name, trial) in samples:
+            raise ValueError("Unexpected or duplicate measurement")
+        doc = json.loads((base / f"{name}-{trial - 1}.json").read_text())
+        row.update(audit(doc, row))
+        if not 0 < row["outer_wall_s"] < math.inf:
+            raise ValueError("Invalid measurement time")
+        samples[name, trial] = row
+    names = set(plan["commands"])
+    if not names or set(samples) != set(
+        itertools.product(names, range(1, plan["repeats"] + 1))
+    ):
+        raise ValueError("Incomplete or extra measurements")
+    for name in sorted(names):
+        rows = [samples[name, i] for i in range(1, plan["repeats"] + 1)]
+        first = rows[0]
+        duration = first["audio_s"]
+        keys = (
+            "audio_s",
+            "speaker_link",
+            "schedule",
+            "chunk_seconds",
+            "kv",
+            "static_kv",
+            "int8_encoder",
+            "head_attn",
+            "amx",
+            "amx_encoder",
+            "amx_prefill",
+            "amx_attn",
+            "simulate_amx",
+            "repack",
+            "prefill",
+            "bwin",
+            "link_mode",
+            "cam_workers",
+            "cam_threads",
+        )
+        if any(r.get(k) != first.get(k) for r in rows for k in keys):
+            raise ValueError("Mixed durations or configurations")
+        times = [r["outer_wall_s"] for r in rows]
+        limit = plan["target_min"] * duration / 60
+        median = statistics.median(times)
+        env = machine(plan["host"])
+        if first.get("simulate_amx"):
+            env["environment"] = "tile_simulation"
+        simulated = env["environment"] in ("translation", "tile_simulation")
+        result = {
+            "input_group": number,
+            "config": name,
+            **env,
+            "pin_groups": len(plan["pin_groups"]) or None,
+            "target_minutes_per_hour": plan["target_min"],
+            "audio_s": duration,
+            "full_3600s_with_speakers": bool(first["speaker_link"])
+            and abs(duration - 3600) < 1e-5,
+            "trials": len(times),
+            "median_s": median,
+            "max_s": max(times),
+            "time_margin_s": None if simulated else round(limit - max(times), 4),
+            "rtf": None if simulated else round(median / duration, 6),
+            "unique_outputs": len({r["segments_sha256"] for r in rows}),
+            "min_last_end_s": min(r["last_end_s"] for r in rows),
+            "min_union_s": min(r["union_s"] for r in rows),
+            "min_speakers": min(r["output_speakers"] or 0 for r in rows),
+            **{k: first.get(k) for k in keys if k not in ("audio_s", "speaker_link")},
+        }
+        for key in (
+            "generated",
+            "max_window_tokens",
+            "empty_chunks",
+            "bad_timestamps",
+            "timestamp_overshoot_s",
+            "dropped_segments",
+            "unmatched_segments",
+            "largest_gap_s",
+            "longest_exact_repeat",
+            "output_speakers",
+            "sampled_tree_rss_mib",
+            "cgroup_lifetime_peak_mib",
+            "guest_steal_pct",
+            "cgroup_throttled_s",
+            "cer",
+            "cpcer",
+            "der",
+        ):
+            result["max_" + key.removeprefix("max_")] = max(
+                (r[key] for r in rows if r.get(key) is not None), default=None
+            )
+        for key in (
+            "encode_s",
+            "prefill_s",
+            "decode_s",
+            "speaker_merge_s",
+            "other_s",
+            "worker_gap_s",
+        ):
+            result["median_" + key] = statistics.median(r["stages"][key] for r in rows)
+        if any(
+            isinstance(value, str) and not re.fullmatch(r"[a-zA-Z0-9_]+", value)
+            for value in result.values()
+        ):
+            raise ValueError("Unexpected text in numerical report")
+        yield result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "folders", nargs="+", type=Path, help="Sweep outputs in comparison order"
+    )
+    args = parser.parse_args()
+    rows = [r for i, path in enumerate(args.folders, 1) for r in review(path, i)]
+    writer = csv.DictWriter(sys.stdout, fieldnames=list(rows[0]), lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(rows)
+
+
+if __name__ == "__main__":
+    main()

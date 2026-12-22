@@ -1,0 +1,32 @@
+[
+  {
+    "case": "eight60",
+    "file": "m0",
+    "separate_rerun": true,
+    "chunk": 19,
+    "offset": 1140.0,
+    "original_start": 57.62,
+    "original_end": 60.02,
+    "action": "clipped"
+  },
+  {
+    "case": "eight60-hold",
+    "file": "m2",
+    "separate_rerun": true,
+    "chunk": 12,
+    "offset": 720.0,
+    "original_start": 48.82,
+    "original_end": 60.02,
+    "action": "clipped"
+  },
+  {
+    "case": "s01-eight",
+    "file": "S01",
+    "separate_rerun": false,
+    "chunk": 26,
+    "offset": 1560.0,
+    "original_start": 59.12,
+    "original_end": 60.02,
+    "action": "clipped"
+  }
+]

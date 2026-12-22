@@ -1,0 +1,17 @@
+vendor,instance,reference_threads,required_fraction,encoder_limit_s_per_30s,required_encoder_fraction
+aws,m8a.2xlarge,8,0.3238,5.6771,0.1563
+azure,Standard_F8ads_v7,8,0.3412,5.695,0.1806
+azure,Standard_F8as_v6,8,0.4658,5.1371,0.2634
+aws,m7a.2xlarge,8,0.4705,5.0999,0.2645
+azure,Standard_D8as_v7,4,0.5537,5.0566,0.3748
+oci,VM.Standard.E6.Flex.4-32,4,0.5637,5.1695,0.4022
+gcp,n4d-standard-8,4,0.5737,5.0481,0.4018
+gcp,t2d-standard-8,8,0.5881,4.9202,0.407
+azure,Standard_D8s_v7,4,0.614,4.5084,0.3935
+aws,m7i.2xlarge,4,0.6171,4.352,0.3768
+aws,m8i.2xlarge,4,0.6513,4.1761,0.4086
+azure,Standard_D8s_v6,4,0.7523,3.9084,0.5511
+gcp,n4-standard-8,4,0.895,3.5766,0.7921
+hcloud,ccx33,4,0.9498,3.8377,0.9073
+oci,VM.Standard.E4.Flex.4-32,4,1.0775,3.3314,1.1649
+gcp,n2d-standard-8,4,1.1267,3.1398,1.2858

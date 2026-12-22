@@ -1,0 +1,212 @@
+"""Benchmark identical meeting and worker layouts across AMX formats."""
+
+import argparse
+import csv
+import itertools
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from review import review
+from sweep import parse_config
+
+HERE = Path(__file__).resolve().parent
+FORMATS = ("off", "int8", "int8g", "bf16")
+MODES = ["baseline"] + [
+    "-".join(pair)
+    for pair in itertools.product(FORMATS, repeat=2)
+    if pair != ("off", "off")
+]
+
+
+def flags(mode, simulate):
+    if mode == "baseline":
+        return []
+    encoder, prefill = mode.split("-")
+    opts = []
+    if encoder != "off":
+        opts += ["--amx-encoder", encoder]
+    if prefill != "off":
+        opts += ["--amx-prefill", prefill]
+    if simulate:
+        opts.append("--simulate-amx")
+    return opts
+
+
+def is_hour_trial(result):
+    """Eligibility for the *timing* check only. Speech quality needs its own review."""
+    return (
+        result["environment"] == "x86_8_logical"
+        and result["target_minutes_per_hour"] == 15
+        and result["full_3600s_with_speakers"]
+        and result["allowed_cpus"] == 8
+        and (result["quota_cpus"] is None or result["quota_cpus"] >= 8)
+        and result["min_speakers"] > 0
+        and result["max_dropped_segments"] == 0
+        and result["max_unmatched_segments"] == 0
+    )
+
+
+def run(args, binary, model, backend):
+    modes = args.mode or (
+        ["baseline"]
+        if backend == "cpu"
+        else ["baseline", "int8-off", "int8-int8", "int8-bf16", "bf16-bf16"]
+    )
+    configs = args.config or [(2, 4, 4)]
+    if (
+        len(set(modes)) != len(modes)
+        or args.repeats < 1
+        or len(set(configs)) != len(configs)
+    ):
+        raise ValueError("Use unique modes and configs, and positive repeats")
+    if any(workers * threads > 8 for workers, threads, _ in configs):
+        raise ValueError(
+            "This comparison is limited to 8 vCPUs. Use sweep.py for larger machines."
+        )
+    if backend not in {"cpu", "simulate", "amx"} or (
+        backend == "cpu" and modes != ["baseline"]
+    ):
+        raise ValueError("Use a compatible setup.sh build or an AMX bundle")
+    if backend == "amx" and os.environ.get("MOSS_TRANSLATED_TEST") == "1":
+        raise ValueError("AMX measurements require a native Linux host")
+    if any(m != "baseline" for m in modes):
+        test = subprocess.run(
+            [str(binary / "moss-check-amx"), "--full"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        print(test.stdout, end="", flush=True)
+        expected = "simulation" if backend == "simulate" else "hardware"
+        if test.returncode or f"AMX_OK engine={expected} " not in test.stdout:
+            raise RuntimeError("AMX verification failed. " + test.stderr[-500:])
+    wav = args.wav.resolve(strict=True)
+    reference = args.textgrid or wav.with_suffix(".TextGrid")
+    if args.textgrid and not reference.is_file():
+        raise FileNotFoundError(reference)
+    command = [
+        sys.executable,
+        str(HERE / "sweep.py"),
+        str(wav),
+        "--cli",
+        str(binary / "moss-transcribe"),
+        "--model",
+        str(model / "mixed.gguf"),
+        "--cam",
+        str(model / "campplus.onnx"),
+        "--cam-workers",
+        "8",
+        "--cam-threads",
+        "1",
+        "--repeats",
+        str(args.repeats),
+        "--repack",
+        "--chunk-sec",
+        str(args.chunk_sec),
+        "--prefill",
+        str(args.prefill),
+        "--kv",
+        args.kv,
+        "--schedule",
+        args.schedule,
+    ]
+    if reference.is_file():
+        command.extend(["--textgrid", str(reference)])
+    if sys.platform.startswith("linux") and not args.no_pin:
+        command.extend(["--pin", "--smt"])
+    if args.head_attn:
+        command.append("--head-attn")
+    for workers, threads, slots in configs:
+        command.extend(["--config", f"{workers}x{threads}x{slots}"])
+    args.out.mkdir(parents=True, exist_ok=False)
+    with (args.out / "comparison.csv").open("x", newline="") as dest:
+        writer = None
+        for index, mode in enumerate(modes, 1):
+            out = args.out / mode
+            print("Measuring", mode, flush=True)
+            options = flags(mode, backend == "simulate")
+            if args.amx_attn and mode != "baseline":
+                options.append("--amx-attn")
+            subprocess.run([*command, "--out", str(out), *options], check=True)
+            for report in review(out, index):
+                check = None
+                if is_hour_trial(report):
+                    check = report["max_s"] <= 900
+                row = {"mode": mode, "hour_within_900s": check, **report}
+                if writer is None:
+                    writer = csv.DictWriter(dest, fieldnames=list(row))
+                    writer.writeheader()
+                writer.writerow(row)
+                dest.flush()
+                print(
+                    mode,
+                    row["config"],
+                    "median_s",
+                    row["median_s"],
+                    "max_s",
+                    row["max_s"],
+                    "hour_within_900s",
+                    check,
+                    "cpcer",
+                    row["max_cpcer"],
+                    "der",
+                    row["max_der"],
+                    flush=True,
+                )
+    print("Local numerical report", args.out / "comparison.csv")
+
+
+def main(bundle=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    if bundle is None:
+        parser.add_argument(
+            "work", type=Path, help="Work directory created by setup.sh"
+        )
+    parser.add_argument(
+        "wav",
+        type=Path,
+        help="16 kHz mono PCM16. Matching .TextGrid is used if present.",
+    )
+    parser.add_argument(
+        "out", type=Path, help="New directory for local transcripts and comparison.csv"
+    )
+    parser.add_argument(
+        "--mode",
+        action="append",
+        choices=MODES,
+        help="Repeat to compare encoder-prefill pairs",
+    )
+    parser.add_argument(
+        "--config",
+        action="append",
+        type=parse_config,
+        help="WORKERSxTHREADSxSLOTS. Default 2x4x4.",
+    )
+    parser.add_argument("--textgrid", type=Path)
+    parser.add_argument("--chunk-sec", type=int, choices=(30, 60, 90, 120), default=60)
+    parser.add_argument("--prefill", type=int, default=512)
+    parser.add_argument("--kv", choices=("f16", "q8"), default="f16")
+    parser.add_argument(
+        "--schedule", choices=("contiguous", "interleave"), default="contiguous"
+    )
+    parser.add_argument("--repeats", type=int, default=1)
+    attention = parser.add_mutually_exclusive_group()
+    attention.add_argument("--head-attn", action="store_true")
+    attention.add_argument(
+        "--amx-attn",
+        action="store_true",
+        help="Also run BF16 attention for non-baseline modes",
+    )
+    parser.add_argument("--no-pin", action="store_true")
+    args = parser.parse_args()
+    if bundle is None:
+        work = args.work.resolve()
+        run(args, work / "build", work / "models", (work / "mode").read_text().strip())
+    else:
+        run(args, bundle / "bin" / "amx", bundle / "models", "amx")
+
+
+if __name__ == "__main__":
+    main()

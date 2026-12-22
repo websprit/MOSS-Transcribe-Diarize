@@ -1,0 +1,79 @@
+{
+  "dev": {
+    "similarity": 0.46,
+    "min_s": 2,
+    "cer": 22.119,
+    "cpcer": 21.309,
+    "der": 16.702,
+    "spk": 6,
+    "row": {
+      "units": 7030,
+      "hyp_units": 7216,
+      "ref_speakers": 6,
+      "hyp_speakers": 6,
+      "edits": 1555,
+      "speaker_edits": 1498,
+      "speech_s": 1837.095562,
+      "der_error_s": 306.836271
+    }
+  },
+  "second": {
+    "similarity": 0.46,
+    "min_s": 2,
+    "cer": 19.261,
+    "cpcer": 24.296,
+    "der": 11.631,
+    "spk": 6,
+    "row": {
+      "units": 7388,
+      "hyp_units": 7371,
+      "ref_speakers": 7,
+      "hyp_speakers": 6,
+      "edits": 1423,
+      "speaker_edits": 1795,
+      "speech_s": 1678.152917,
+      "der_error_s": 195.182365
+    }
+  },
+  "overall": {
+    "cer": 20.655,
+    "cpcer": 22.84,
+    "der": 14.281
+  },
+  "initial_dev": {
+    "similarity": 0.55,
+    "min_s": 5,
+    "cer": 22.119,
+    "cpcer": 23.03,
+    "der": 17.647,
+    "spk": 5,
+    "row": {
+      "units": 7030,
+      "hyp_units": 7216,
+      "ref_speakers": 6,
+      "hyp_speakers": 5,
+      "edits": 1555,
+      "speaker_edits": 1619,
+      "speech_s": 1837.095562,
+      "der_error_s": 324.184388
+    }
+  },
+  "initial_second": {
+    "similarity": 0.55,
+    "min_s": 5,
+    "cer": 19.261,
+    "cpcer": 24.296,
+    "der": 11.631,
+    "spk": 6,
+    "row": {
+      "units": 7388,
+      "hyp_units": 7371,
+      "ref_speakers": 7,
+      "hyp_speakers": 6,
+      "edits": 1423,
+      "speaker_edits": 1795,
+      "speech_s": 1678.152917,
+      "der_error_s": 195.182365
+    }
+  }
+}

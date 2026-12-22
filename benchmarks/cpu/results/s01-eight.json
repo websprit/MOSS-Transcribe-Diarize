@@ -1,0 +1,108 @@
+[
+  {
+    "config": "2x4x4",
+    "trial": 1,
+    "model": "mr-q8q4.gguf",
+    "workers": 2,
+    "threads_per_worker": 4,
+    "chunk_seconds": 60,
+    "slots": 4,
+    "kv": "f16",
+    "static_kv": false,
+    "max_new": 1440,
+    "repack": true,
+    "amx": false,
+    "prefill": 512,
+    "bwin": 1,
+    "chunks": 60,
+    "complete_eos": 60,
+    "segments": 1465,
+    "dropped_segments": 0,
+    "output_speakers": 6,
+    "speaker_link": "campplus.onnx",
+    "cam_workers": 1,
+    "cam_threads": 2,
+    "link_mode": "offline",
+    "similarity": 0.55,
+    "min_seconds": 5.0,
+    "audio_s": 3600.0,
+    "asr_wall_s": 251.5718,
+    "link_and_merge_s": 12.3584,
+    "elapsed_s": 263.9302,
+    "audio_s_per_s": 13.64,
+    "min_per_audio_hour": 4.3988,
+    "peak_single_child_mib": 3219.2,
+    "sum_encode_s": 234.0711,
+    "sum_prefill_s": 91.5456,
+    "sum_decode_s": 157.2047,
+    "generated": 35191,
+    "empty_chunks": 0,
+    "bad_timestamps": 1,
+    "unmatched_segments": 1,
+    "outer_wall_s": 263.9906,
+    "sampled_tree_rss_mib": null,
+    "cer": 39.328,
+    "cpcer": 44.712,
+    "der": 43.55,
+    "multi_local_windows": 60,
+    "speaker_counts": [
+      {
+        "segments": 310,
+        "duration_s": 498.09,
+        "windows": 48
+      },
+      {
+        "segments": 256,
+        "duration_s": 427.06,
+        "windows": 42
+      },
+      {
+        "segments": 677,
+        "duration_s": 1191.39,
+        "windows": 58
+      },
+      {
+        "segments": 52,
+        "duration_s": 53.0,
+        "windows": 12
+      },
+      {
+        "segments": 159,
+        "duration_s": 208.55,
+        "windows": 39
+      },
+      {
+        "segments": 11,
+        "duration_s": 14.3,
+        "windows": 3
+      }
+    ],
+    "repeated_adjacent_pairs": 17,
+    "repeated_across_windows": 0,
+    "longest_repeated_segment_chars": 8,
+    "max_generated": 963,
+    "min_generated": 171,
+    "union_s": 2241.64,
+    "largest_gap_s": 38.22,
+    "last_end_s": 3599.98,
+    "longest_exact_consecutive_repeat": 3,
+    "packed_matrices": [
+      209,
+      209
+    ],
+    "int8_matrices": [
+      0,
+      0
+    ],
+    "segments_sha256": "a451ac5a2d6e4365b956358bdf73ce2fb887d4f5a729f207fc9881c9c7d71eb2",
+    "anomalies": [
+      {
+        "chunk": 26,
+        "offset": 1560.0,
+        "original_start": 59.12,
+        "original_end": 60.02,
+        "action": "clipped"
+      }
+    ]
+  }
+]
