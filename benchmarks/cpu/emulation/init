@@ -10,6 +10,9 @@ $bb grep -m1 '^model name' /proc/cpuinfo
 $bb grep -m1 '^flags' /proc/cpuinfo
 $bb grep XCOMP /proc/cpuinfo || :
 res=0
+if [ -f /check/probe_amx.py ]; then
+  PATH=/usr/local/bin:/usr/bin:/bin python3.12 -S /check/probe_amx.py || res=$?
+fi
 for f in /test/*;do
   [ -x "$f" ] || continue
   echo "running $f"

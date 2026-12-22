@@ -43,6 +43,21 @@ echo "Logs in $dest"
 cp "$here/init" "$dest/init"
 mkdir "$dest/test"
 cp "$binary" "$dest/test/check-amx"
+if [[ ${MOSS_TEST_PROBE:-0} == 1 ]]; then
+  # Run the unmodified dependency-free guest preflight before the C++ test.
+  mkdir -p "$dest/probe/check"
+  cp "$here"/../{probe_amx,host,launch,review}.py "$dest/probe/check/"
+  docker run --rm --platform linux/amd64 --network none -v "$dest/probe:/out" \
+    -w /out python:3.12-slim-bookworm sh -ec '
+    mkdir -p usr/local/bin usr/local/lib usr/bin lib
+    cp /usr/local/bin/python3.12 usr/local/bin/
+    cp -a /usr/local/lib/libpython3.12.so.1.0 /usr/local/lib/python3.12 usr/local/lib/
+    cp /usr/bin/lscpu usr/bin/
+    for f in libffi.so.8 libcrypto.so.3 libz.so.1 libsmartcols.so.1; do
+      cp -L "/lib/x86_64-linux-gnu/$f" lib/
+    done
+  '
+fi
 docker run --rm --network none -v "$dest:/out" -w /out "$tools" sh -ec '
 mkdir -p iso root/bin root/test root/dev root/sys root/proc root/tmp root/lib64 root/lib
 cp /kernel/bin/busybox root/bin/
@@ -53,6 +68,7 @@ test -d "$lib" || lib=/lib/x86_64-linux-gnu
 cp -L "$lib/ld-linux-x86-64.so.2" root/lib64/
 for f in libc.so.6 libm.so.6 libgcc_s.so.1 libstdc++.so.6; do cp -L "$lib/$f" root/lib/;done
 cp -a test/. root/test/
+if [ -d probe ]; then cp -a probe/. root/; fi
 (cd root; find . | cpio --quiet -o -H newc) >iso/root.cpio
 cp /kernel/boot/vmlinuz-* iso/linux
 cp /usr/lib/ISOLINUX/isolinux.bin /usr/lib/syslinux/modules/bios/ldlinux.c32 iso/
@@ -92,4 +108,9 @@ grep -q 'END MOSS AMX rc=0' serial.log
 grep -q 'AMX first-use XFD #NM' vm.log
 grep -q 'AMX_OK engine=hardware cases=135 values=204480' serial.log
 grep -q 'AMX_ATTN_OK engine=hardware cases=6 values=25856' serial.log
+if [[ ${MOSS_TEST_PROBE:-0} == 1 ]]; then
+  grep -q '"candidate": true' serial.log
+  grep -q '"guest_cpus": 1,' serial.log
+  grep -q '"eight_vcpu_visible": false' serial.log
+fi
 echo 'Emulated Linux AMX passed. No native throughput was measured.'

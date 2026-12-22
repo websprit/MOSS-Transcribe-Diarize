@@ -75,5 +75,26 @@
       "xfd_first_use": 6,
       "compilation": "Linux amd64 with -march=sapphirerapids instead of -march=native, GCC 12.2"
     }
-  ]
+  ],
+  "probe": {
+    "backend": "Bochs, same virtual machine and C++ check as release flags above",
+    "python": "3.12.16",
+    "probe_sha256": "e5184b5b66ce09a45714aab321da4bafa95702092e8a21a68d24c467371bf3ea",
+    "candidate": true,
+    "guest_cpus": 1,
+    "eight_vcpu_visible": false,
+    "visible_core_groups": [
+      [
+        0
+      ]
+    ],
+    "missing_flags": [],
+    "xstate_permission": true,
+    "xstate_errno": null,
+    "cpp_check": {
+      "binary_sha256": "c39cdc6ffc0aa6da012785abeefad50834153c2137c4a9323eaec054a1f30a70",
+      "arch_prctl_accepted": true,
+      "xfd_first_use": 6
+    }
+  }
 }

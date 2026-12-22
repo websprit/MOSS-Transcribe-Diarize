@@ -22,7 +22,7 @@ python3 -S benchmarks/cpu/probe_amx.py
 
 [检查脚本](../benchmarks/cpu/probe_amx.py)列出来宾、允许的逻辑 CPU 数、SMT 分组、内存和可见的 cgroup v2 限额。`candidate=true` 表示通过了指令标志与 [Linux XTILEDATA 权限](https://docs.kernel.org/arch/x86/xstate.html)检查。`eight_vcpu_visible` 单独报告可见 CPU 数与配额。核对供应商规格和内存后再决定是否下载模型。权限仅对当前进程有效，容器内仍需运行自检。`xstate_permission=null` 表示架构、转译状态或 CPU 标志未通过，程序没有尝试申请权限。`false` 表示内核未提供所需状态或申请失败，可查看 `xstate_errno`。
 
-已在 2 vCPU EPYC、Apple Silicon 和显式转译的 Linux amd64 容器中验证拒绝路径。模拟的 Linux Xeon 上运行的是 C++ 版本的内核检查，未实际运行这个 Python 探测器的硬件成功路径。
+已在 2 vCPU EPYC、Apple Silicon 和显式转译的 Linux amd64 容器中验证拒绝路径。在 Bochs 模拟的单核 Xeon 上，Python 3.12 读到 1 个虚拟核，`candidate=true`、`xstate_permission=true`、`eight_vcpu_visible=false`，随后独立的 C++ 自检也通过。说明指令资格和机器规模可分别判断。详见[探测记录](../benchmarks/cpu/results/amx-check.json)。
 
 ### 验收顺序
 
@@ -92,6 +92,23 @@ F16 KV 每个活跃 token 占 28 层 × 2 份 × 8 个 KV 头 × 128 维 × 2 �
 | INT8 分组 / BF16 | 14.831 | 14.273 | 11.159 | 3,575 |
 
 **不能用这一场选定精度。** 参考共 2,333 个计分单位，14.874% 和 14.831% 分别对应 347 和 346 次编辑。20 组均输出 4 位说话人，参考有 6 位，其中两位分别只有 1.08 秒和 5.18 秒的标注语音。没有丢段指合并器保留了已识别的发言，模型本身仍可能漏听或把多人合并。真机筛选还要检查短发言、重叠、窗口交界和姓名。
+
+### 三场中文会议的复测
+
+用同一配置在 AISHELL-4 另外两场会议 m2、m3 的前 600 秒复测五种替换和基线。每次独立分配说话人编号。下表合并 m0、m2、m3 三场的错误数和分母，CER、cpCER 按 7,064 个参考字词计分，DER 按 1,699.84 说话人秒计分。结果是百分数，详见[逐场原始计数](../benchmarks/cpu/results/amx-meetings.csv)和[样本准备步骤](../benchmarks/cpu/README.md)。
+
+| 编码器 / 预填充 | Whisper 注意力 | CER | cpCER | DER |
+|---|---|---:|---:|---:|
+| ggml / ggml | ggml | 11.424 | 11.920 | 7.934 |
+| INT8 / INT8 | ggml | 11.311 | 11.806 | 8.038 |
+| INT8 / BF16 | ggml | 11.481 | 11.891 | 7.936 |
+| INT8 / INT8 | BF16 tile | 11.325 | 11.750 | 8.027 |
+| INT8 / BF16 | BF16 tile | 11.297 | 11.792 | 7.958 |
+| 分组 INT8 / BF16 | BF16 tile | 11.452 | 11.934 | 7.920 |
+
+**真机先比较 INT8 / INT8 与 INT8 / BF16，分别测试两种注意力。** 三场合并后，INT8 / BF16 加 BF16 注意力的普通编辑数从基线 807 降到 798，但 DER 略增。第一场 CER 最低的两个方案换到其他会议都没能稳定领先。差异很小，无法据此推断真实会议的精度排序。
+
+[全部 32 次运行](../benchmarks/cpu/results/amx-meetings.csv)的 320 个窗口均收到 EOS，无空窗、时间越界、丢段或未匹配发言。三场的标注人数分别为 6、6、5，所有受测配置只输出 4、5、2 人。m2 有人总共只说了 1.15 秒，m3 有三位标注语音分别为 1.20、2.06、3.15 秒。默认声纹聚类用至少 5 秒语音建簇，短发言可能被归到其他人。是否漏转或合错人仍需对照原声检查。
 
 ### 连续一小时中文讨论
 

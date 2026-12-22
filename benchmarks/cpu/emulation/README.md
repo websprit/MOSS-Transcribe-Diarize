@@ -18,7 +18,7 @@ MTD_AMX_SIMULATE=ON bash "$BENCH/build.sh" "$WORK"
 
 ## 指令级测试
 
-[Bochs 固定版本](https://github.com/bochs-emu/Bochs/tree/cd8828ff9a2d9c0cc35075aba8ac53a9029cce72) 内运行 Debian 的 x86-64 Linux 云内核和 BusyBox initramfs。只送入 `moss-check-amx` 和运行库，不需要权重、音频、特殊内核模块或特权容器。示例在 macOS arm64、Clang、Docker 上验证过，构建配置使用 GCC 12 的 Linux x86-64 交叉编译器。依赖 Docker、Git、CMake、make 和本机 C/C++ 编译器。首次下载源码、工具与内核需要联网。
+[Bochs 固定版本](https://github.com/bochs-emu/Bochs/tree/cd8828ff9a2d9c0cc35075aba8ac53a9029cce72) 内运行 Debian 的 x86-64 Linux 云内核和 BusyBox initramfs。默认只送入 `moss-check-amx` 和运行库，不需要权重、音频、特殊内核模块或特权容器。示例在 macOS arm64、Clang、Docker 上验证过，构建配置使用 GCC 12 的 Linux x86-64 交叉编译器。依赖 Docker、Git、CMake、make 和本机 C/C++ 编译器。首次下载源码、工具与内核需要联网。
 
 ```bash
 BENCH="$PWD/benchmarks/cpu"
@@ -31,6 +31,8 @@ docker run --rm --network none -v "$WORK/source:/src:ro" -v "$WORK/bin:/out" \
 CC=clang CXX=clang++ bash "$BENCH/emulation/run.sh" \
   "$WORK/bin/amx/moss-check-amx" "$WORK/vm"
 ```
+
+可选地在最后一条命令前设置 `MOSS_TEST_PROBE=1`。此时还要求 Docker 能运行 `linux/amd64` 的 `python:3.12-slim-bookworm`。脚本复制其中的 Python、标准库、lscpu 和必要的动态库，在模拟的 Linux 下先用 `python3.12 -S` 执行原样的 [probe_amx.py](../probe_amx.py)。来宾只有 1 个虚拟核，应同时看到 `candidate=true`、`guest_cpus=1` 和 `eight_vcpu_visible=false`，随后由单独的 C++ 进程重新申请权限并执行指令测试。
 
 若已有原生 Linux 包，直接将 `bin/amx/moss-check-amx` 传给最后一条命令即可。`BOCHS_REPO` 可设为含固定提交的本地 Git 仓库，`BOCHS_TOOLS` 可指定本地已构建的工具镜像。复用目录时会复用编好的 Bochs。更改补丁后使用新目录。Dockerfile 使用 Debian 12 当期云内核，记录的软件包校验值对应本次运行，之后的 APT 镜像可能提供更新的内核。
 

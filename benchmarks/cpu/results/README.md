@@ -7,6 +7,7 @@
 ## 公开版 AMX
 
 - [AMX 质量比较](amx-quality.csv)记录同一条 600 秒中文会议上不同计算路径的 EOS、输出、错误率和矩阵计数。基线在宿主机原生运行，其余使用软件 tile 仿真，均不提供目标机器的速度排名。方法与适用范围见 [AMX 说明](../../../docs/amx.md)。
+- [三场会议复测](amx-meetings.csv)按 m0、m2、m3 的前 600 秒列出 20、6、6 组原始计数。首场与上一项重合。合并同一方案时对分子分母分别求和，依次计算 `edits / units`、`speaker_edits / units` 和 `der_error_s / speech_s`。
 - [解码调度回放](amx-decode-replay.csv)基于公开版仿真对 L_ZH_055 的 60 窗输出长度，比较 1 或 2 个进程、1 到 8 个槽和两种调度。GB 各列按逻辑矩阵大小汇总，详见[解码回放](../../../docs/amx.md)。
 - [指令验证](amx-check.json)区分软件模拟与 Bochs 运行的 x86-64 Linux 指令。未在原生 Xeon 上运行。重现方式见[模拟器说明](../emulation/README.md)。
 - [源码快速开始](../README.md)使用公开上游和动态形状 CAM++。下文的其他记录来自早期实验，含原型与旧版固定形状声纹模型。不同后端上的时长不能相互代替。
@@ -15,6 +16,7 @@
 
 - [inputs.csv](inputs.csv) 列出关键文件的字节数和 SHA-256。镜像里的 `mixed.gguf` 对应 `mr-q8q4.gguf`。模型与数据的快照号见[复现说明](../README.md)。
 - [AISHELL-4 测试集](https://huggingface.co/datasets/AISHELL/AISHELL-4/tree/aada72727856313b19d4a030383c426364931dbf/test)的 m0、m1、m2、m3 依次为 `L_R003S01C02`、`L_R004S01C01`、`M_R003S05C01`、`S_R004S02C01`。均为第 0 声道、前 1,800 秒，每次重新进行说话人匹配。合计一小时的数据是 m0 + m1 或 m2 + m3。`m0-30.wav`、`m0-120.wav`、`m0-240.wav` 和 `m0-480.wav` 都从 60 秒处开始，后缀表示长度。镜像包的十分钟初筛样本取 m0 的 0 至 600 秒。
+- 表中 `meeting.wav` 对应 `--sample m0`。`m2-600.wav`、`m3-600.wav` 是 `--sample m2`、`--sample m3` 输出的十分钟音频在清单中的别名。TextGrid 为整场原标注，评分时按实际录音长度裁切。
 - [MS-Bench](https://huggingface.co/datasets/ASLP-lab/MS-Bench/tree/cfdd0f6fca0dd8d4391788a8dd2bd39b08c15ef6) 的 S01 为连续一小时英语。评分时按连续英文与数字串分词，报告 WER 与 cpWER。中文按单字和连续英文数字串处理。[评分代码](../score.py)对每场找最优说话人排列。DER 含重叠、不设边界容差。
 - [LongAudioSpan](https://huggingface.co/datasets/holvan/LongAudioSpan/tree/4c9956be3e4fb99e9050b7f09d059786cc789916) 连续中文各取 3,600 秒。003 和 055 从开头，054 从 1,920 秒处开始。输入散列在对应的记录中。没有逐段说话人、时间和文字联合标注，输出人数、覆盖和文本摘要只能用于一致性检查。
 
