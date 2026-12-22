@@ -127,7 +127,7 @@ def commands(args, groups):
         if args.vnni_decode:
             argv.append("--vnni-decode")
         if args.cam:
-            argv += ["--cam", str(args.cam), "--link", "offline"]
+            argv += ["--cam", str(args.cam), "--link", args.link]
             argv += [
                 "--cam-threads",
                 str(args.cam_threads),
@@ -205,6 +205,7 @@ def main():
     )
     p.add_argument("--max-new", type=int, help="Generated token limit per window")
     p.add_argument("--cam", type=Path)
+    p.add_argument("--link", choices=("offline", "recurrent"), default="offline")
     p.add_argument("--cam-threads", type=int, default=2)
     p.add_argument("--cam-workers", type=int, default=1)
     p.add_argument(
@@ -232,6 +233,8 @@ def main():
         p.error("Provide unique configurations and a positive repeat count")
     if args.textgrid and not args.cam:
         p.error("Use --cam for meeting-level cpCER")
+    if args.link == "recurrent" and not args.cam:
+        p.error("Recurrent speaker linking requires --cam")
     if min(args.cam_workers, args.cam_threads) < 1:
         p.error("Use positive counts for speaker embedding workers and threads")
     if not math.isfinite(args.target_min) or args.target_min <= 0:
@@ -272,6 +275,13 @@ def main():
     if args.dry_run:
         print(json.dumps(meta, indent=2))
         return
+    # Keep a local input digest so post-hoc comparisons can distinguish
+    # different meetings of the same duration, even across container runs.
+    digest = hashlib.sha256()
+    with args.wav.open("rb") as audio:
+        for block in iter(lambda: audio.read(1024 * 1024), b""):
+            digest.update(block)
+    meta["audio_sha256"] = digest.hexdigest()
     args.out.mkdir(parents=True, exist_ok=False)
     (args.out / "plan.json").write_text(json.dumps(meta, indent=2))
     rng = random.Random(42)
@@ -341,6 +351,7 @@ def main():
                 "vnni_gqa": args.vnni_gqa,
                 "vnni_decode": args.vnni_decode,
                 "group_chunks": args.group_chunks,
+                "link_mode": args.link if args.cam else None,
                 "simulate_amx": args.simulate_amx,
                 "median_s": elapsed,
                 "min_s": min(r["outer_wall_s"] for r in rows),

@@ -19,6 +19,21 @@ cat hour-fast/compare/comparison.csv
 
 转写结果在 `hour-fast/compare/int8-bf16/2x4x16-0.json`。默认跑一次。验收时可追加 `--repeats 3`，对照 F16 解码缓存可换用 `--preset xeon-8-f16` 和新输出目录。两组使用相同的混合量化模型，预填充精度、块大小和每进程槽数有差异。下文给出对应的完整参数。
 
+### 自动识别人数并在转写后核对
+
+`--link recurrent` 用 CAM++ 声纹复核只在一个窗口中出现的长发言，并保留与常驻发言者差异明显的声纹。不需要指定人数。下列命令先用同一段音频转写，再单独给评分程序提供标注。
+
+```bash
+for sec in 30 60 90 120; do
+  bash verify-8vcpu.sh --no-reference --compare meeting.wav "run-$sec" \
+    --preset xeon-8-f16 --chunk-sec "$sec" --group-chunks 120 --link recurrent
+done
+bash verify-8vcpu.sh --choose-meeting meeting.TextGrid \
+  run-{30,60,90,120}/compare/int8-int8 > selection.json
+```
+
+`--no-reference` 阻止脚本自动挂载同名标注。`--choose-meeting` 仅读取标注与各次的结果目录，检查相同音频、逐窗完整性和全场人数。只有人数相符、无丢段、无未匹配发言、无空窗、正常结束且原始时间越界不超过 0.25 秒的配置才进入排序。依次比较文字错误、按人拼接错误、分离错误和耗时。每个目录应包含 `plan.json`、`measurements.jsonl` 和转写 JSON。返回的 `selected.input_group` 从第一个目录起按 1 编号。没有合格配置时 `selected` 为 `null`。没有人工标注时可只运行第一步，仍然自动输出人数，准确性需人工核实。
+
 ### 可选样本与常规 CPU 路径
 
 以下示例使用另行准备的 `moss-cpu-sample` 目录。没有样本时将文件名换成自己的 WAV。

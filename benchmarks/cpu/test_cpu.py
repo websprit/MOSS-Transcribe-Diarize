@@ -225,9 +225,9 @@ esac
             ids = folder / "moss-cpu-8vcpu.id"
             ids.write_text(f"{manifest}\n{config}\n")
 
-            def check(restored):
+            def check(restored, *options):
                 return subprocess.run(
-                    ["bash", str(verify), "--check-amx"],
+                    ["bash", str(verify), *(options or ["--check-amx"])],
                     cwd=folder,
                     check=False,
                     env={
@@ -245,6 +245,17 @@ esac
                 self.assertIn(expected, result.stdout)
                 (folder / "loaded").unlink()
             self.assertNotEqual(check(index).returncode, 0)
+            (folder / "test.wav").touch()
+            (folder / "test.TextGrid").touch()
+            result = check(config, "--no-reference", "--compare", "test.wav", "out", "--link", "recurrent")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("TextGrid", result.stdout)
+            self.assertIn("--link recurrent", result.stdout)
+            result = check(config, "--choose-meeting", "test.TextGrid", "out")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("choose-meeting /reference.TextGrid /sweep-0", result.stdout)
+            self.assertIn(":/sweep-0:ro", result.stdout)
+            self.assertNotIn(".wav", result.stdout)
             ids.write_text("moss-cpu:8vcpu\n")
             self.assertNotEqual(check(config).returncode, 0)
 
@@ -366,6 +377,8 @@ esac
                 "--vnni-decode",
                 "--simd-gelu",
                 "--amx-prefill-attn",
+                "--link",
+                "recurrent",
                 "--group-chunks",
                 "60",
                 "--config",
@@ -404,6 +417,7 @@ esac
                 self.assertIn("1x8x16", command)
                 self.assertEqual(command[command.index("--group-chunks") + 1], "60")
                 self.assertEqual(command[command.index("--bwin") + 1], "2")
+                self.assertEqual(command[command.index("--link") + 1], "recurrent")
             self.assertNotIn("--simulate-amx", control)
             self.assertNotIn("--amx-attn", control)
             self.assertNotIn("--amx-prefill-attn", control)
@@ -1108,6 +1122,31 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
         self.assertEqual(links[1], {})
         self.assertEqual(cluster([{}]), [{}])
 
+    def test_recurrent_linking_needs_independent_windows_and_preserves_guests(self):
+        from speaker import recurrent_assignment
+
+        # Two local IDs in one window do not establish a recurring voice.
+        x = np.array([[1.0, 0], [0.5, np.sqrt(0.75)]])
+        same = recurrent_assignment([0, 0, 1], [0, 0, 1], x)
+        self.assertEqual(list(same), [0, 1])
+        separate = recurrent_assignment([0, 1, 2], [0, 0, 1], x)
+        self.assertEqual(list(separate), [0, 0])
+        for n in (1, 2, 3, 5, 6, 8):
+            voices = np.eye(n + 2)
+            recurring = {str(i): (voices[i], 6.0) for i in range(n)}
+            noisy = 0.5 * voices[0] + np.sqrt(0.75) * voices[n]
+            features = [
+                recurring, {}, recurring,
+                {"noisy": (noisy, 5.5), "guest": (voices[n + 1], 7.0)},
+            ]
+            baseline = cluster(features)
+            self.assertNotEqual(baseline[0]["0"], baseline[3]["noisy"])
+            linked = cluster(features, recurrent=True)
+            self.assertEqual(linked[0]["0"], linked[3]["noisy"])
+            self.assertNotIn(linked[3]["guest"], linked[0].values())
+            self.assertEqual(len({s for row in linked for s in row.values()}), n + 1)
+            self.assertEqual(linked[1], {})
+
     def test_parallel_speaker_windows_keep_order(self):
         class Fake(CamPlus):
             def __init__(self):
@@ -1134,6 +1173,90 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
             )
             self.assertEqual(baseline[0], baseline[4])
             self.assertNotEqual(baseline[0], baseline[1])
+
+    @unittest.skipUnless(
+        find_spec("rapidfuzz") and find_spec("scipy"), "Scoring extras required"
+    )
+    def test_meeting_comparison_rejects_different_recordings(self):
+        from choose_meeting import compare
+
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = Path(tmp, "one"), Path(tmp, "two")
+            for path, digit in [(a, "a"), (b, "b")]:
+                path.mkdir()
+                (path / "plan.json").write_text(json.dumps({"audio_sha256": digit * 64}))
+                (path / "measurements.jsonl").write_text("")
+            with patch("choose_meeting.review", return_value=[]):
+                with self.assertRaisesRegex(ValueError, "different audio"):
+                    compare([a, b], None)
+
+    @unittest.skipUnless(
+        find_spec("rapidfuzz") and find_spec("scipy"), "Scoring extras required"
+    )
+    def test_meeting_selection_checks_all_repeats_and_speaker_counts(self):
+        from choose_meeting import choose
+
+        base = dict(
+            audio_s=720, annotated_s=710, units=1200, input_group=1,
+            config="2x4x8", chunk_seconds=30, edits=20, speaker_edits=24,
+            der_error_s=12, outer_wall_s=100, count_matches=True, integrity=True,
+        )
+        better = dict(base, input_group=2, chunk_seconds=60, edits=16, outer_wall_s=120)
+        self.assertEqual(choose([base, better])["chunk_seconds"], 60)
+        equal = dict(base, input_group=3, outer_wall_s=99)
+        self.assertEqual(choose([base, equal])["input_group"], 3)
+        for key in ("speaker_edits", "der_error_s"):
+            slower = dict(base, input_group=4, **{key: base[key] - 1})
+            self.assertEqual(choose([slower, equal])["input_group"], 4)
+        self.assertEqual(choose([base, better, dict(better, edits=21)])["input_group"], 1)
+        for key in ("count_matches", "integrity"):
+            failed = dict(better, **{key: False})
+            self.assertIsNone(choose([better, failed]))
+            self.assertEqual(choose([base, better, failed])["input_group"], 1)
+        with self.assertRaises(ValueError):
+            choose([base, dict(better, audio_s=820)])
+
+    @unittest.skipUnless(
+        find_spec("rapidfuzz") and find_spec("scipy"), "Scoring extras required"
+    )
+    def test_meeting_selection_checks_unannotated_tail_and_raw_counts(self):
+        from choose_meeting import evaluate
+
+        profile = dict(
+            audio_s=3, chunk_seconds=3, chunks=1, complete_eos=1, segments=2,
+            generated=10, output_speakers=2, speaker_link="test.onnx", bad_timestamps=0,
+            dropped_segments=0, unmatched_segments=0, empty_chunks=0,
+        )
+        seg = dict(start=0, end=1, speaker="A", text="word", local_speaker="A", chunk=0)
+        segments = [seg, dict(seg, start=2, end=3, speaker="B", local_speaker="B")]
+        doc = dict(
+            audio_seconds=3, segments=segments, timestamp_anomalies=[], profile=profile,
+            windows=[dict(offset=0, duration=3, generated=10)],
+        )
+        row = dict(profile, outer_wall_s=0.8, segments_sha256=hashlib.sha256(
+            json.dumps(segments, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest())
+        with tempfile.TemporaryDirectory() as tmp:
+            grid = Path(tmp, "sample.TextGrid")
+            grid.write_text(
+                'xmax = 2\nitem []:\n    item [1]:\n        name = "a"\n'
+                '        xmin = 0\n        xmax = 1\n        text = "word"\n'
+            )
+            actual = evaluate(doc, row, grid)
+            self.assertEqual(actual["output_speakers"], 2)
+            self.assertEqual(actual["cer"], 0)
+            self.assertFalse(actual["count_matches"])
+            self.assertTrue(actual["integrity"])
+            with self.assertRaises(ValueError):
+                evaluate(doc, dict(row, output_speakers=1), grid)
+            with self.assertRaises(ValueError):
+                evaluate(doc, dict(row, speaker_link=""), grid)
+            second = dict(segments[1], chunk=1)
+            changed = [seg, second]
+            changed_row = dict(row, segments_sha256=hashlib.sha256(
+                json.dumps(changed, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest())
+            self.assertFalse(evaluate(dict(doc, segments=changed), changed_row, grid)["integrity"])
 
     @unittest.skipUnless(
         find_spec("rapidfuzz") and find_spec("scipy"), "Scoring extras required"

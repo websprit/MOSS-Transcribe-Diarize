@@ -16,6 +16,7 @@ from scipy.fft import rfft
 
 SR = 16_000
 WIN = 299 * 160 + 400
+LONG_MATCH = 0.36
 
 
 def unit(vector):
@@ -188,8 +189,10 @@ class CamPlus:
                             pool.submit(self.extract, read(chunk), chunk["segments"])
                         )
                     result.extend(job.result() for job in pending)
-        if mode == "offline":
-            return cluster(result, similarity, min_seconds)
+        if mode in ("offline", "recurrent"):
+            return cluster(result, similarity, min_seconds, recurrent=mode == "recurrent")
+        if mode != "online":
+            raise ValueError("Unknown speaker linking mode")
         tracker = Tracker()
         return [tracker.match(chunk) for chunk in result]
 
@@ -227,7 +230,7 @@ class Tracker:
                 if (
                     k in matched
                     or i in used
-                    or score < (0.36 if seconds >= 3 else 0.26)
+                    or score < (LONG_MATCH if seconds >= 3 else 0.26)
                 ):
                     continue
                 matched[k] = i
@@ -243,12 +246,35 @@ class Tracker:
                 continue
             scores = [float(v @ center) for center in self.centers]
             best = int(np.argmax(scores))
-            threshold = 0.2 if initial else (0.15 if seconds < 4 else 0.36)
+            threshold = 0.2 if initial else (0.15 if seconds < 4 else LONG_MATCH)
             matched[k] = best if scores[best] >= threshold else self.add(v, seconds)
         return {k: f"S{i + 1:02d}" for k, i in matched.items()}
 
 
-def cluster(features, similarity=0.55, min_seconds=5.0):
+def recurrent_assignment(windows, labels, centers):
+    """Match one-window clusters to independently recurring voices.
+
+    Only long turns count towards support. Multiple local IDs in the same
+    window are one observation. Never let a reassigned cluster vote for a
+    later merge, or force isolated guests into the recurring set.
+    """
+    support = [set() for _ in centers]
+    for window, label in zip(windows, labels):
+        support[label].add(window)
+    stable = [i for i, seen in enumerate(support) if len(seen) > 1]
+    mapping = np.arange(len(centers))
+    if stable:
+        targets = centers[stable]
+        for i, seen in enumerate(support):
+            if len(seen) == 1:
+                cosines = targets @ centers[i]
+                best = int(cosines.argmax())
+                if cosines[best] >= LONG_MATCH:
+                    mapping[i] = stable[best]
+    return mapping
+
+
+def cluster(features, similarity=0.55, min_seconds=5.0, *, recurrent=False):
     """Link stable local speakers first, then assign short turns to a centroid.
 
     Average linkage operates on local speakers, not frames or all segments.
@@ -275,6 +301,9 @@ def cluster(features, similarity=0.55, min_seconds=5.0):
     centers /= np.maximum(np.linalg.norm(centers, axis=1)[:, None], 1e-9)
     assigned = (x @ centers.T).argmax(axis=1)
     assigned[anchors] = labels
+    if recurrent:
+        mapping = recurrent_assignment([items[i][0] for i in anchors], labels, centers)
+        assigned = mapping[assigned]
     ids = {}
     result = [{} for _ in features]
     for (idx, local, _, _), gid in zip(items, assigned):

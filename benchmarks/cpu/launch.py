@@ -114,6 +114,7 @@ def main(argv):
   score transcript.json reference.TextGrid
   speaker-errors transcript.json reference.TextGrid
   meeting-report transcript.json reference.TextGrid
+  choose-meeting reference.TextGrid sweep-directory [sweep-directory ...]
 
 Defaults: 2 workers x 4 threads x 4 slots, 60s windows, Q8/Q4 + CPU_REPACK,
 F16 KV and offline CAM++ (8 workers x 1 thread). Use --plain to disable packing or --amx to try AMX.
@@ -126,6 +127,7 @@ Use --vnni-decode to accelerate Q4_0 decode on AVX-512 VNNI CPUs.
 Use --simd-gelu for AVX-512 Whisper bias and activation.
 Use --amx-prefill-attn for causal prompt attention with F16 K/V.
 Use --schedule activity to assign busier windows first without skipping audio.
+Use --link recurrent to compare isolated speaker clusters to recurring voices.
 MOSS_ISA=auto|avx2|avx512|amx chooses the executable. No external requests.""")
         return
     action, *args = argv
@@ -142,12 +144,15 @@ MOSS_ISA=auto|avx2|avx512|amx chooses the executable. No external requests.""")
         "check-vnni",
         "check-gelu",
         "meeting-report",
+        "choose-meeting",
     ):
         raise SystemExit("Unknown command. Use --help.")
     if action == "speaker-errors":
         return execute_script("speaker_errors", args)
     if action == "meeting-report":
         return execute_script("meeting_report", args)
+    if action == "choose-meeting":
+        return execute_script("choose_meeting", args)
     if action == "score":
         return execute_script(action, args)
     if sys.platform != "linux" or platform.machine() not in ("amd64", "x86_64"):

@@ -4,9 +4,13 @@
 set -euo pipefail
 umask 077
 compare=no
+reference=yes
+if [[ ${1:-} == --no-reference ]]; then reference=no; shift; fi
 if [[ ${1:-} == --compare ]]; then compare=yes; shift; fi
-if [[ ${1:-} != --check-amx && ${1:-} != --check-gqa && $# -lt 2 ]]; then
-  echo "Usage: $0 --check-amx | --check-gqa | [--compare] meeting.wav new-output-directory [options]" >&2
+if [[ ${1:-} != --check-amx && ${1:-} != --check-gqa && $# -lt 2 ]] ||
+   [[ ${1:-} == --choose-meeting && $# -lt 3 ]]; then
+  echo "Usage: $0 --check-amx | --check-gqa | [--no-reference] [--compare] meeting.wav new-output-directory [options]" >&2
+  echo "       $0 --choose-meeting reference.TextGrid sweep-directory [sweep-directory ...]" >&2
   exit 2
 fi
 base=$(cd "$(dirname "$0")" && pwd)
@@ -39,7 +43,7 @@ find_loaded_image() {
   return 1
 }
 if ! image=$(find_loaded_image); then
-  docker load -i "$base/moss-cpu-8vcpu.tar"
+  docker load -i "$base/moss-cpu-8vcpu.tar" >&2
   if ! image=$(find_loaded_image); then
     echo "Loaded image does not match the exported IDs. Check the archive and ID file." >&2
     exit 1
@@ -49,6 +53,23 @@ if [[ ${1:-} == --check-amx || ${1:-} == --check-gqa ]]; then
   exec docker run --rm --pull never --platform linux/amd64 --network none \
     --env MOSS_ISA --env MOSS_TRANSLATED_TEST --read-only --cap-drop ALL \
     --security-opt no-new-privileges "$image" "${1#--}" --full
+fi
+if [[ ${1:-} == --choose-meeting ]]; then
+  grid=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+  if [ ! -f "$grid" ]; then echo "Missing TextGrid: $grid" >&2; exit 2; fi
+  shift 2
+  mounts=( -v "$grid:/reference.TextGrid:ro" )
+  paths=()
+  for folder in "$@"; do
+    source_dir=$(cd "$folder" && pwd)
+    path="/sweep-${#paths[@]}"
+    mounts+=(-v "$source_dir:$path:ro")
+    paths+=("$path")
+  done
+  exec docker run --rm --pull never --platform linux/amd64 --network none \
+    --read-only --cap-drop ALL --security-opt no-new-privileges \
+    --user "$(id -u):$(id -g)" "${mounts[@]}" "$image" \
+    choose-meeting /reference.TextGrid "${paths[@]}"
 fi
 input=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 if [ ! -f "$input" ]; then echo "Missing PCM16 WAV: $input" >&2; exit 2; fi
@@ -62,7 +83,7 @@ if [[ $compare == yes ]]; then
 else
   extra=( sweep /input.wav --out /work/bench )
 fi
-if [ -f "${input%.*}.TextGrid" ]; then
+if [[ $reference == yes && -f "${input%.*}.TextGrid" ]]; then
   mounts+=(-v "${input%.*}.TextGrid:/reference.TextGrid:ro")
   extra+=(--textgrid /reference.TextGrid)
 fi

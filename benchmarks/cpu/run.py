@@ -605,9 +605,9 @@ def transcribe(args):
         "cam_workers": args.cam_workers if args.cam else None,
         "cam_threads": args.cam_threads if args.cam else None,
         "link_mode": args.link if args.cam else None,
-        "similarity": args.similarity if args.cam and args.link == "offline" else None,
+        "similarity": args.similarity if args.cam and args.link != "online" else None,
         "min_seconds": args.min_seconds
-        if args.cam and args.link == "offline"
+        if args.cam and args.link != "online"
         else None,
         "audio_s": duration,
         "asr_wall_s": round(asr_end - start, 4),
@@ -706,7 +706,7 @@ def main():
         default=1,
         help="Extract speaker features from this many windows at once",
     )
-    parser.add_argument("--link", choices=("online", "offline"), default="offline")
+    parser.add_argument("--link", choices=("online", "offline", "recurrent"), default="offline")
     parser.add_argument(
         "--similarity", type=float, default=0.55, help="Offline linkage threshold"
     )
@@ -718,6 +718,8 @@ def main():
     )
     args = parser.parse_args()
     check_tile_args(parser, args)
+    if args.link == "recurrent" and not args.cam:
+        parser.error("Recurrent speaker linking requires --cam")
     if not 0 < args.similarity < 1 or not 0 < args.min_seconds <= args.chunk_sec:
         parser.error("Invalid offline speaker linking thresholds")
     args.max_new = args.max_new or min(5120, max(1024, 24 * args.chunk_sec))

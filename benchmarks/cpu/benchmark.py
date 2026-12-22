@@ -156,6 +156,8 @@ def run(args, binary, model, backend):
         args.kv,
         "--schedule",
         args.schedule,
+        "--link",
+        args.link,
     ]
     if reference.is_file():
         command.extend(["--textgrid", str(reference)])
@@ -247,6 +249,7 @@ def main(bundle=None):
         help="WORKERSxTHREADSxSLOTS. Default 2x4x4.",
     )
     parser.add_argument("--textgrid", type=Path)
+    parser.add_argument("--link", choices=("offline", "recurrent"), default="offline")
     parser.add_argument("--chunk-sec", type=int, choices=(30, 60, 90, 120))
     parser.add_argument("--group-chunks", type=positive, default=30)
     parser.add_argument("--prefill", type=positive)
