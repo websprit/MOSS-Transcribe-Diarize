@@ -14,6 +14,48 @@
 #include <vector>
 #include <cmath>
 using namespace moss_cpu::gqa;
+
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+// Compare the packed reduction and register accumulators with the original
+// single-time-step score and four-time-step value kernels. Exercise every
+// tail, unaligned inputs and a stride larger than the head dimension.
+static bool check_f16_pair() {
+    std::mt19937 rng(3721);
+    auto sample = [&]() { return (int(rng() % 8191) - 4095) / 1847.f; };
+    constexpr int cap = 2201;
+    for (int stride : {dim, dim + 5}) {
+        std::vector<Half> k(1 + stride * cap), v(k.size());
+        std::vector<float> q(2 * dim), scores(2 * cap), baseline(2 * cap);
+        for (auto &x : q)
+            x = sample();
+        for (auto *array : {&k, &v})
+            for (auto &x : *array)
+                x = ggml_fp32_to_fp16(sample());
+        for (int i = 1; i <= 41; ++i) {
+            int n = i <= 40 ? i : cap;
+            float expected[2 * dim]{}, actual[2 * dim], inv[2];
+            auto *s = baseline.data();
+            logits(q.data(), k.data() + 1, stride, n, s, s + n);
+            logits8(q.data(), k.data() + 1, stride, n, scores.data(), scores.data() + n);
+            if (std::memcmp(s, scores.data(), 2 * n * sizeof(float)))
+                return false;
+            softmax(s, n, inv);
+            int t = 0;
+            for (; t + 4 <= n; t += 4)
+                reduce<4>(v.data() + 1 + t * stride, stride, s + t, s + n + t, expected);
+            for (; t < n; ++t)
+                reduce<1>(v.data() + 1 + t * stride, stride, s + t, s + n + t, expected);
+            for (int j = 0; j < 2 * dim; ++j)
+                expected[j] *= inv[j / dim];
+            pair(q.data(), k.data() + 1, v.data() + 1, stride, n, actual, scores.data());
+            if (std::memcmp(expected, actual, sizeof(expected)))
+                return false;
+        }
+    }
+    return true;
+}
+#endif
+
 struct Trial {
     ggml_cgraph *graph;
     ggml_cplan plan;
@@ -237,6 +279,12 @@ int main(int argc, char **argv) {
         std::puts("threads,slots,max_length,ggml_us,paired_us,ratio,paired_max_abs,ggml_max_abs,mean_abs_diff");
     }
     ggml_cpu_init();
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    if (!check_f16_pair()) {
+        std::fprintf(stderr, "F16 GQA differs from the unblocked FP32 reduction\n");
+        return 7;
+    }
+#endif
     auto param = ggml_threadpool_params_default(threads);
     auto pool = ggml_threadpool_new(&param);
     double worst = 0;

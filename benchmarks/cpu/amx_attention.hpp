@@ -145,6 +145,15 @@ class Attention {
 #endif
         }
     }
+    // AMX reads and writes 64 bytes per tile row. Avoid split cache lines
+    // without changing the element type of the FP32 score buffer.
+    template <class T> static T *aligned_space(std::vector<T> &storage, size_t count) {
+        static_assert(64 % sizeof(T) == 0);
+        storage.resize(count + 64 / sizeof(T));
+        size_t bytes = -reinterpret_cast<uintptr_t>(storage.data()) & 63;
+        return storage.data() + bytes / sizeof(T);
+    }
+
     template <int width, bool causal> static void run(ggml_tensor *dst, int ith, int nth, void *ptr) {
         auto *self = static_cast<Attention *>(ptr);
         const auto *q = dst->src[0], *k = dst->src[1], *v = dst->src[2];
@@ -162,14 +171,21 @@ class Attention {
         }
         const int length = past + t, padded = (length + 31) / 32 * 32;
         const float scale = 1.f / std::sqrt(float(width));
-        std::vector<uint8_t> keys(padded * width * 2), values(padded * width * 2), prob(padded * 32 * 2);
-        std::vector<float> scores(32 * padded);
+        // Each panel is a multiple of 64 bytes. Value initialization also
+        // zeroes the unused tail of the final K and V tiles.
+        const size_t panel_bytes = size_t(padded) * width * 2;
+        std::vector<uint8_t> panels;
+        std::vector<float> logits;
+        auto *keys = aligned_space(panels, panel_bytes * 2 + padded * 64);
+        auto *values = keys + panel_bytes;
+        auto *prob = values + panel_bytes;
+        auto *scores = aligned_space(logits, 32 * padded);
         alignas(64) uint8_t queries[32 * width * 2]{};
         alignas(64) float scaled[width], result[32 * width];
         Session session;
         for (int i = ith; i < kv * batches; i += nth) {
             int head = i % kv, b = i / kv;
-            pack<width, causal>(k, v, keys.data(), values.data(), head, b, length, padded);
+            pack<width, causal>(k, v, keys, values, head, b, length, padded);
             for (int h = head * group; h < (head + 1) * group; ++h) {
                 for (int start = 0; start < t; start += 32) {
                     int valid = std::min(32, t - start);
@@ -184,15 +200,14 @@ class Attention {
                             convert_bf16(scaled + p * 32, queries + p * 2048 + r * 64, 32);
                     }
                     for (int j = 0; j < span; j += 32)
-                        session.multiply<true>(queries, keys.data() + j * width * 2, width / 32,
-                                               scores.data() + j, 4 * span);
+                        session.multiply<true>(queries, keys + j * width * 2, width / 32,
+                                               scores + j, 4 * span);
                     for (int r = 0; r < valid; ++r) {
-                        auto *s = scores.data() + r * span;
-                        normalize(s, causal ? past + start + r + 1 : t, span, prob.data() + r * 64);
+                        auto *s = scores + r * span;
+                        normalize(s, causal ? past + start + r + 1 : t, span, prob + r * 64);
                     }
                     for (int j = 0; j < width; j += 32)
-                        session.multiply<true>(prob.data(), values.data() + j * padded * 2, span / 32,
-                                               result + j, 4 * width);
+                        session.multiply<true>(prob, values + j * padded * 2, span / 32, result + j, 4 * width);
                     for (int r = 0; r < valid; ++r) {
                         auto *dest = static_cast<uint8_t *>(dst->data) + b * dst->nb[3] +
                                      (start + r) * dst->nb[2] + h * dst->nb[1];

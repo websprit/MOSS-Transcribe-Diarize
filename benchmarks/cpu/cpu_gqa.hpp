@@ -111,23 +111,84 @@ static_assert(dim % (4 * width) == 0);
 
 // Two Qwen3 query heads share a single K/V head. Compute both dots while
 // the key vector is in registers and do the same with the weighted values.
+inline void dot_sums(const float *q, const Half *key, F &a, F &b) {
+    F u[4]{}, v[4]{};
+    for (int d = 0; d < dim; d += 4 * width) {
+        for (int j = 0; j < 4; ++j) {
+            int i = d + j * width;
+            F x = unpack(key + i);
+            u[j] = mac(x, load(q + i), u[j]);
+            v[j] = mac(x, load(q + dim + i), v[j]);
+        }
+    }
+    a = (u[0] + u[1]) + (u[2] + u[3]);
+    b = (v[0] + v[1]) + (v[2] + v[3]);
+}
+
 inline void logits(const float *q, const Half *k, size_t step, int n, float *s0, float *s1) {
     const float scale = 1.0f / std::sqrt(float(dim));
     for (int t = 0; t < n; ++t) {
-        F u[4]{}, v[4]{};
-        auto *key = k + t * step;
-        for (int d = 0; d < dim; d += 4 * width) {
-            for (int j = 0; j < 4; ++j) {
-                int a = d + j * width;
-                F x = unpack(key + a);
-                u[j] = mac(x, load(q + a), u[j]);
-                v[j] = mac(x, load(q + dim + a), v[j]);
-            }
-        }
-        s0[t] = scale * sum((u[0] + u[1]) + (u[2] + u[3]));
-        s1[t] = scale * sum((v[0] + v[1]) + (v[2] + v[3]));
+        F a, b;
+        dot_sums(q, k + t * step, a, b);
+        s0[t] = scale * sum(a);
+        s1[t] = scale * sum(b);
     }
 }
+
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+// Reduce both query heads across eight time steps. Each shuffle halves the
+// remaining lanes per dot product (16, 8, 4, 2, 1), in the same addition
+// order as sum(). No partial sums are extracted to scalar registers.
+inline F fold_one(const float *q, const Half *k) {
+    F a, b;
+    dot_sums(q, k, a, b);
+    return _mm512_shuffle_f32x4(a, b, 0x44) + _mm512_shuffle_f32x4(a, b, 0xee);
+}
+inline F fold_two(const float *q, const Half *k, size_t step) {
+    F a = fold_one(q, k), b = fold_one(q, k + step);
+    return _mm512_shuffle_f32x4(a, b, 0x88) + _mm512_shuffle_f32x4(a, b, 0xdd);
+}
+inline F fold_four(const float *q, const Half *k, size_t step) {
+    F a = fold_two(q, k, step), b = fold_two(q, k + 2 * step, step);
+    return _mm512_shuffle_ps(a, b, 0x44) + _mm512_shuffle_ps(a, b, 0xee);
+}
+inline void logits8(const float *q, const Half *k, size_t step, int n, float *s0, float *s1) {
+    const auto order = _mm512_setr_epi32(0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15);
+    const F scale = splat(1.0f / std::sqrt(float(dim)));
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        F a = fold_four(q, k + i * step, step);
+        F b = fold_four(q, k + (i + 4) * step, step);
+        F sums = _mm512_shuffle_ps(a, b, 0x88) + _mm512_shuffle_ps(a, b, 0xdd);
+        // The low half has even time steps for both heads, the high half odd.
+        F scores = _mm512_permutexvar_ps(order, sums) * scale;
+        _mm256_storeu_ps(s0 + i, _mm512_castps512_ps256(scores));
+        _mm256_storeu_ps(s1 + i, _mm512_extractf32x8_ps(scores, 1));
+    }
+    if (i < n)
+        logits(q, k + i * step, step, n - i, s0 + i, s1 + i);
+}
+
+// AVX-512 has enough registers for the two complete 128-wide accumulators.
+// Visit values in chronological order, then normalize as we store the result.
+inline void weighted_values(const Half *v, size_t step, int n, const float *s0, const float *s1,
+                            const float *inv, float *out) {
+    F a[dim / width]{}, b[dim / width]{};
+    for (int i = 0; i < n; ++i) {
+        F p = splat(s0[i]), q = splat(s1[i]);
+        for (int j = 0; j < dim / width; ++j) {
+            F val = unpack(v + i * step + j * width);
+            a[j] = mac(val, p, a[j]);
+            b[j] = mac(val, q, b[j]);
+        }
+    }
+    for (int j = 0; j < dim / width; ++j) {
+        store(out + j * width, a[j] * splat(inv[0]));
+        store(out + dim + j * width, b[j] * splat(inv[1]));
+    }
+}
+#endif
+
 // Accumulate four consecutive values together. This keeps two FP32
 // accumulators per vector instead of repeatedly rounding through FP16.
 template <int block>
@@ -172,8 +233,13 @@ inline void softmax(float *scores, int n, float *inv) {
 inline void pair(const float *q, const Half *k, const Half *v, size_t step, int n, float *out,
                  float *scores) {
     float *s0 = scores, *s1 = scores + n;
-    logits(q, k, step, n, s0, s1);
     float inv[2];
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    logits8(q, k, step, n, s0, s1);
+    softmax(scores, n, inv);
+    weighted_values(v, step, n, s0, s1, inv, out);
+#else
+    logits(q, k, step, n, s0, s1);
     softmax(scores, n, inv);
     std::fill(out, out + 2 * dim, 0.0f);
     int t = 0;
@@ -184,6 +250,7 @@ inline void pair(const float *q, const Half *k, const Half *v, size_t step, int 
     for (int h = 0; h < 2; ++h)
         for (int d = 0; d < dim; ++d)
             out[h * dim + d] *= inv[h];
+#endif
 }
 
 inline void run(T *dst, int ith, int nth, void *user) {
