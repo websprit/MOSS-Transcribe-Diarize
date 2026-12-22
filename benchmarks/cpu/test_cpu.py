@@ -874,6 +874,47 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
         self.assertGreater(rates([score(ref, merged)])["cpcer"], 0)
         self.assertEqual(rates([score(ref, merged)])["cer"], 0)
 
+    @unittest.skipUnless(
+        find_spec("rapidfuzz") and find_spec("scipy"), "Scoring extras required"
+    )
+    def test_speaker_error_components(self):
+        from speaker_errors import breakdown
+
+        ref = [
+            {"start": 0, "end": 2, "speaker": "A"},
+            {"start": 1, "end": 3, "speaker": "B"},
+        ]
+        a = dict(ref[0], chunk=0, local_speaker=1, speaker="S1")
+        b = dict(ref[1], chunk=0, local_speaker=2, speaker="S2")
+        # Overlapping segments of the same person count only once.
+        correct = breakdown(ref, [a, b, dict(a, start=1)])
+        self.assertEqual(correct["speech_s"], 4)
+        self.assertEqual(correct["overlap_s"], 1)
+        self.assertEqual(correct["der_error_s"], 0)
+
+        missing = breakdown(ref, [a])
+        self.assertEqual(missing["local_missed_s"], 2)
+        self.assertEqual(missing["local_missed_during_overlap_s"], 1)
+        self.assertEqual(missing["missed_s"], 2)
+        self.assertEqual(missing["der_error_s"], 2)
+        self.assertEqual(breakdown(ref, [])["missed_s"], 4)
+
+        merged = breakdown(ref, [a, dict(b, speaker="S1", end=4)])
+        self.assertEqual(merged["local_missed_s"], 0)
+        self.assertEqual(merged["missed_s"], 1)
+        self.assertEqual(merged["false_alarm_s"], 1)
+        self.assertEqual(merged["confusion_s"], 1)
+        self.assertEqual(merged["der_error_s"], 3)
+
+        with self.assertRaisesRegex(ValueError, "multiple output speakers"):
+            breakdown(ref, [a, dict(b, local_speaker=1)])
+        with self.assertRaisesRegex(ValueError, "speech interval"):
+            breakdown(ref, [dict(a, end=float("inf"))])
+        with self.assertRaisesRegex(ValueError, "nonempty reference"):
+            breakdown([], [a])
+        other_chunk = dict(b, chunk=1, local_speaker=1, start=2)
+        self.assertEqual(breakdown(ref, [a, other_chunk])["missed_s"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
