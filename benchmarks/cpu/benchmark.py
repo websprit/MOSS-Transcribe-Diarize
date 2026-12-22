@@ -124,7 +124,7 @@ def run(args, binary, model, backend):
             markers.append(f"AMX_CAUSAL_OK engine={expected} cases=12 ")
         verify("moss-check-amx", "--full", "AMX", *markers)
     wav = args.wav.resolve(strict=True)
-    reference = args.textgrid or wav.with_suffix(".TextGrid")
+    reference = None if args.no_reference else (args.textgrid or wav.with_suffix(".TextGrid"))
     if args.textgrid and not reference.is_file():
         raise FileNotFoundError(reference)
     command = [
@@ -159,7 +159,7 @@ def run(args, binary, model, backend):
         "--link",
         args.link,
     ]
-    if reference.is_file():
+    if reference is not None and reference.is_file():
         command.extend(["--textgrid", str(reference)])
     if sys.platform.startswith("linux") and not args.no_pin:
         command.extend(["--pin", "--smt"])
@@ -248,7 +248,12 @@ def main(bundle=None):
         type=parse_config,
         help="WORKERSxTHREADSxSLOTS. Default 2x4x4.",
     )
-    parser.add_argument("--textgrid", type=Path)
+    reference = parser.add_mutually_exclusive_group()
+    reference.add_argument("--textgrid", type=Path)
+    reference.add_argument(
+        "--no-reference", action="store_true",
+        help="Skip automatic .TextGrid discovery and scoring, even for a matching file.",
+    )
     parser.add_argument("--link", choices=("offline", "recurrent"), default="offline")
     parser.add_argument("--chunk-sec", type=int, choices=(30, 60, 90, 120))
     parser.add_argument("--group-chunks", type=positive, default=30)

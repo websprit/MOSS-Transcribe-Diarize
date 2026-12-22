@@ -299,6 +299,35 @@ esac
             with patch.object(sys, "stderr", io.StringIO()), self.assertRaises(SystemExit):
                 parse("--preset", "xeon-8-f16", *bad.split())
 
+    def test_unscored_benchmark_ignores_adjacent_reference(self):
+        import benchmark
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "mode").write_text("cpu")
+            wav = root / "input.wav"
+            wav.touch()
+            grid = wav.with_suffix(".TextGrid")
+            grid.touch()
+            for index, flags in enumerate(([], ["--no-reference"], ["--textgrid", str(grid)])):
+                argv = ["benchmark.py", str(root), str(wav), str(root / str(index)), *flags]
+                with (
+                    patch.object(sys, "argv", argv),
+                    patch("benchmark.subprocess.run") as launch,
+                    patch("benchmark.review", return_value=[]),
+                ):
+                    benchmark.main()
+                command = launch.call_args.args[0]
+                expected = "--no-reference" not in flags
+                self.assertEqual("--textgrid" in command, expected)
+                self.assertEqual(str(grid) in command, expected)
+            with (
+                patch.object(sys, "argv", argv + ["--no-reference"]),
+                patch.object(sys, "stderr", io.StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                benchmark.main()
+
     def test_amx_frontend(self):
         self.assertTrue(requires_amx("compare", []))
         self.assertTrue(requires_amx("run", ["--amx-attn"]))
