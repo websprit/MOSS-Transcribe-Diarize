@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 from host import choose_cores, core_groups, describe, measured
-from run import add_tile_args, check_tile_args
+from run import SCHEDULES, add_tile_args, check_tile_args
 
 
 def parse_config(text):
@@ -162,7 +162,7 @@ def main():
     )
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument(
-        "--schedule", choices=("contiguous", "interleave"), default="contiguous"
+        "--schedule", choices=SCHEDULES, default="contiguous"
     )
     layout = p.add_mutually_exclusive_group()
     add_tile_args(p)

@@ -33,6 +33,7 @@ from run import (
     plan,
     tile_evidence,
     vnni_evidence,
+    worker_input,
 )
 from speaker import WIN, CamPlus, clean_audio, cluster, fbank, windows
 from sweep import stage_times
@@ -772,6 +773,44 @@ esac
         )
         with self.assertRaises(ValueError):
             plan(0, 60, 1, 1)
+
+    def test_activity_schedule_preserves_pcm_order_and_tail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = (Path(tmp) / n for n in ("in.wav", "scratch.wav"))
+            # One-second windows with different amounts of activity, then
+            # a tail of only three samples, too short for an energy frame.
+            pcm = np.zeros(5 * SR + 3, dtype="<i2")
+            for i, samples in enumerate((0, 8000, 12000, 4000, 2000)):
+                pcm[i * SR : i * SR + samples] = i * 500
+            pcm[-3:] = [-1, 3000, -123]
+            with wave.open(str(src), "wb") as f:
+                f.setparams((1, 2, SR, 0, "NONE", ""))
+                f.writeframes(pcm.tobytes())
+            tasks = plan(len(pcm), 1, 2, 2, "activity", src)
+            self.assertEqual(
+                [[a // SR for group in lane for a, _ in group] for lane in tasks],
+                [[2, 4, 0], [1, 3, 5]],
+            )
+            for workers in (1, 2, 3, 8):
+                for limit in (1, 2, 10):
+                    groups = plan(len(pcm), 1, workers, limit, "activity", src)
+                    recovered = []
+                    for lane in groups:
+                        for group in lane:
+                            self.assertTrue(all(b - a == SR for a, b in group[:-1]))
+                            path = worker_input(src, dst, group, len(pcm))
+                            with wave.open(str(path), "rb") as f:
+                                for a, b in group:
+                                    recovered.append((a, f.readframes(b - a)))
+                                self.assertEqual(f.readframes(1), b"")
+                    self.assertEqual(
+                        b"".join(v for _, v in sorted(recovered)), pcm.tobytes()
+                    )
+            ordered = frame_windows(len(pcm), 1)
+            self.assertEqual(worker_input(src, dst, ordered, len(pcm)), src)
+            with self.assertRaisesRegex(ValueError, "Truncated"):
+                plan(6 * SR, 1, 2, 3, "activity", src)
+            self.assertEqual(plan(3, 1, 3, 3, "activity", src), [[[(0, 3)]]])
 
     def test_partial_wav(self):
         with tempfile.TemporaryDirectory() as tmp:

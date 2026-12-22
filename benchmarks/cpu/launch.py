@@ -123,6 +123,7 @@ Add --vnni-gqa to pack the F16 prompt for INT8 decode attention.
 Use --vnni-decode to accelerate Q4_0 decode on AVX-512 VNNI CPUs.
 Use --simd-gelu for AVX-512 Whisper bias and activation.
 Use --amx-prefill-attn for causal prompt attention with F16 K/V.
+Use --schedule activity to assign busier windows first without skipping audio.
 MOSS_ISA=auto|avx2|avx512|amx chooses the executable. No external requests.""")
         return
     action, *args = argv

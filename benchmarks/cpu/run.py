@@ -17,6 +17,7 @@ import wave
 from pathlib import Path
 
 SR = 16_000
+SCHEDULES = ("contiguous", "interleave", "activity")
 RESULT = re.compile(
     r"CPU_RESULT chunk=(\d+) eos=(\d+) generated=(\d+) enc=([\d.]+)ms prefill=([\d.]+)ms"
 )
@@ -27,16 +28,50 @@ def frame_windows(frames, chunk_seconds):
     return [(start, min(start + size, frames)) for start in range(0, frames, size)]
 
 
-def plan(frames, chunk_seconds, workers, group_chunks, schedule="contiguous"):
+def activity_order(wav, windows, size, lanes):
+    """Estimate relative work from 20 ms PCM energies. Never remove any audio."""
+    # A short final window must remain last in its CLI input. A middle
+    # partial window would shift every subsequent fixed-size boundary.
+    full = len(windows) - int(windows[-1][1] - windows[-1][0] < size)
+    if full < 2:
+        return windows
+    if wav is None:
+        raise ValueError("Activity scheduling requires the input WAV")
+    import numpy as np
+
+    with wave.open(str(wav), "rb") as src:
+        energy = np.empty((full, size // (SR // 50)), dtype=np.float32)
+        for row in energy:
+            data = np.frombuffer(src.readframes(size), dtype="<i2")
+            if len(data) != size:
+                raise ValueError("Truncated PCM file")
+            frames = data.astype(np.float32).reshape(-1, SR // 50)
+            row[:] = 10 * np.log10((frames * frames).mean(axis=1) + 1)
+    # Allow changes in room noise, with a global floor to keep quiet
+    # windows from ranking as heavily as sustained speech.
+    low, high = np.percentile(energy, [10, 95], axis=1)
+    cutoff = np.maximum(np.percentile(energy, 10) + 3, np.minimum(low + 8, high - 6))
+    active = (energy > cutoff[:, None]).sum(axis=1)
+    order = sorted(range(full), key=lambda i: -int(active[i]))
+    # Assign high-activity windows first, reversing every other pass to
+    # avoid giving one worker the heaviest window in every group.
+    for start in range(lanes, full, lanes * 2):
+        order[start : start + lanes] = reversed(order[start : start + lanes])
+    return [windows[i] for i in order] + windows[full:]
+
+
+def plan(frames, chunk_seconds, workers, group_chunks, schedule="contiguous", wav=None):
     """Lists by worker and CLI invocation, each holding original frame intervals."""
     windows = frame_windows(frames, chunk_seconds)
     count = len(windows)
     lanes = min(count, workers)
     if not lanes:
         raise ValueError("Empty input")
+    if schedule == "activity":
+        windows = activity_order(wav, windows, chunk_seconds * SR, lanes)
     groups = []
     for i in range(lanes):
-        if schedule == "interleave":
+        if schedule in ("interleave", "activity"):
             lane = windows[i::lanes]
         elif schedule == "contiguous":
             lane = windows[count * i // lanes : count * (i + 1) // lanes]
@@ -359,6 +394,18 @@ def parse_run(log, stdout, intervals, args):
     return chunks, stats
 
 
+def worker_input(src, dest, intervals, total_frames):
+    # A single worker may still receive a permutation of the entire file.
+    if (
+        intervals[0][0] == 0
+        and intervals[-1][1] == total_frames
+        and all(a[1] == b[0] for a, b in zip(intervals, intervals[1:]))
+    ):
+        return src
+    copy_windows(src, dest, intervals)
+    return dest
+
+
 def worker(lane, groups, total_frames, args, tmp):
     opts = {k: v for k, v in os.environ.items() if not k.startswith("MTD_")}
     opts.update(
@@ -392,10 +439,7 @@ def worker(lane, groups, total_frames, args, tmp):
     results = []
     for intervals in groups:
         clock = time.perf_counter()
-        path = args.wav
-        if sum(end - begin for begin, end in intervals) != total_frames:
-            path = tmp / f"lane-{lane}.wav"
-            copy_windows(args.wav, path, intervals)
+        path = worker_input(args.wav, tmp / f"lane-{lane}.wav", intervals, total_frames)
         cmd = prefix + [
             str(args.cli.resolve()),
             "transcribe",
@@ -487,7 +531,7 @@ def transcribe(args):
             raise ValueError("Use 16 kHz mono PCM16 WAV")
         frames = reader.getnframes()
     groups = plan(
-        frames, args.chunk_sec, args.workers, args.group_chunks, args.schedule
+        frames, args.chunk_sec, args.workers, args.group_chunks, args.schedule, args.wav
     )
     if args.logs:
         args.logs.mkdir(exist_ok=True, parents=True)
@@ -607,9 +651,9 @@ def main():
     parser.add_argument("--workers", type=positive, default=1)
     parser.add_argument(
         "--schedule",
-        choices=("contiguous", "interleave"),
+        choices=SCHEDULES,
         default="contiguous",
-        help="Use adjacent windows per worker or distribute windows round-robin",
+        help="Use adjacent, round-robin or energy-ranked windows. All cover every frame.",
     )
     parser.add_argument(
         "--cpu-list", action="append", help="Linux taskset list, once per worker"

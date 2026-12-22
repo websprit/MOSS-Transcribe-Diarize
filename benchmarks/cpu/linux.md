@@ -50,7 +50,26 @@ cat hour-amx/compare/comparison.csv
 
 `--compare` 默认跑 `baseline`、`int8-off`、`int8-int8`、`int8-bf16`、`bf16-bf16`。第一项为重排后的 Q8/Q4 对照，其他名称的前后部分依次表示编码器和预填充，用 `off` 关闭某一阶段的专用内核。`int8g` 每 256 个输入通道独立缩放。自回归解码保留压缩权重。`--amx-attn` 只作用于对照组以外的配置。要单独隔离注意力收益，使用 `bash verify-8vcpu.sh --compare moss-cpu-sample/meeting.wav only-attn --mode baseline --mode attn-only`。原始输出中 `runs[].amx_stages` 和 `amx_attention_heads` 提供执行计数。
 
-`hour_within_900s` 仅在 Linux x86 可见且允许 8 个逻辑 CPU、无已知更低配额、录音恰好 3,600 秒、启用跨窗声纹、没有丢段或未匹配片段时给出判断。它使用最慢一轮的时间。空值表示条件不齐，不能用它判定达标。仍需核对云实例规格、32 GB 内存、语音内容和说话人质量。比较结果仅含数值及运行模式，详细 JSON 包含会议原文。
+`hour_within_900s` 仅在 Linux x86 可见且允许 8 个逻辑 CPU、无已知更低配额、录音恰好 3,600 秒、启用跨窗声纹、没有丢段或未匹配片段且时间越界最多 0.25 秒时给出判断。它使用最慢一轮的时间。空值表示条件不齐，不能用它判定达标。仍需核对云实例规格、32 GB 内存、语音内容和说话人质量。比较结果仅含数值及运行模式，详细 JSON 包含会议原文。
+
+在支持 AMX 的 Xeon 上可用以下组合对照精度和速度。先检查 `--check-amx`，再把 `meeting.wav` 替换为 16 kHz 单声道 PCM16 录音。若有同名 `.TextGrid`，脚本会在推理计时结束后对全场打分。
+
+```bash
+# F16 解码缓存，保留每个窗口的精度对照
+bash verify-8vcpu.sh --compare meeting.wav hour-f16 \
+  --mode int8-int8 --amx-attn --amx-prefill-attn --simd-gelu \
+  --paired-gqa --vnni-decode --config 2x4x8 --schedule interleave \
+  --chunk-sec 120 --group-chunks 30
+
+# BF16 预填充投影和 INT8 解码缓存，双进程各 16 槽
+bash verify-8vcpu.sh --compare meeting.wav hour-compact \
+  --mode int8-bf16 --amx-attn --amx-prefill-attn --simd-gelu \
+  --paired-gqa --vnni-decode --vnni-gqa --config 2x4x16 \
+  --schedule activity --prefill 1024 --chunk-sec 120 --group-chunks 30 --repeats 3
+cat hour-compact/compare/comparison.csv
+```
+
+两条命令同时改变了预填充、缓存和并行策略。若想只测缓存，在两组中都使用 `--config 2x4x8` 以控制内存，保持第二条命令的其他参数不变，另建输出目录并去掉 `--vnni-gqa`。该选项的 `--kv f16` 指预填充临时槽。逐词元解码使用量化后的历史，可能改变文字、时间和归属。即使输出时间已裁到音频范围内，也要检查 `max_timestamp_overshoot_s` 和原始异常。
 
 需要针对一个配置单独计时或更改预填充大小、KV 格式时，可直接使用 `bash verify-8vcpu.sh meeting.wav trial --amx-encoder int8 --amx-prefill bf16 --amx-attn --prefill 1024`。日志缺少任何指定阶段或出现仿真回退都会使运行失败。来宾 CPU 需要暴露 AMX-TILE、AMX-INT8、AMX-BF16、AVX-512 VNNI 和 BF16，并允许 Linux [动态启用 XTILEDATA](https://docs.kernel.org/arch/x86/xstate.html)。具体以自检结果为准。
 
@@ -84,6 +103,7 @@ bash verify-8vcpu.sh moss-cpu-sample/meeting.wav tiles --amx
 - `--int8-encoder` 把 Q8_0 编码器 96 个投影转为 W7A8，重新量化会影响文字、时间戳及说话人。避免与 `--amx` 同用。两个实验选项均默认关闭。日志不符合所请求的计算路径时，脚本会报错。
 - `--amx` 是独立的整模型对照选项，将支持的量化权重交给 ggml AMX INT8 后端。纯 Q8 文件在通用 x86 上可用 `--plain` 关闭重排。以 `MOSS_ISA=avx2 bash verify-8vcpu.sh ...` 可强制选 AVX2。默认自动检查来宾可见指令，满足 VNNI、BF16 等条件才选择 AVX-512 版。
 - `--schedule interleave` 可测试把相邻窗口交给不同进程。`--prefill 1024` 调整预填充块大小，`--bwin 2` 让编码器合算两块 30 秒输入。每次改变一个变量，观察耗时和质量。
+- `--schedule activity` 按音频能量估计窗口工作量，优先分配较密集的窗口。预读计入墙钟时间，保留全部采样点和原时间轴。对比 `--schedule interleave` 时检查 `worker_gap_s`、`outer_wall_s` 和 `segments_sha256`。估计对所有输入不保证有效。
 
 ### 一小时验收
 

@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from review import review
-from run import add_attention_args, add_decode_args, positive
+from run import SCHEDULES, add_attention_args, add_decode_args, positive
 from sweep import parse_config
 
 HERE = Path(__file__).resolve().parent
@@ -257,7 +257,7 @@ def main(bundle=None):
     add_decode_args(parser)
     add_attention_args(parser)
     parser.add_argument(
-        "--schedule", choices=("contiguous", "interleave"), default="contiguous"
+        "--schedule", choices=SCHEDULES, default="contiguous"
     )
     parser.add_argument("--repeats", type=int, default=1)
     attention = parser.add_mutually_exclusive_group()

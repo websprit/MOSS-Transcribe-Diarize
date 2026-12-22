@@ -51,7 +51,9 @@ MOSS 在一次生成中写出时间、说话人编号和正文。`amx-cpu` 的�
 | CPU 预填充块 | 默认至多 512 行，60 秒默认提示约 859 行，分成 512 和 347 | 同窗内连续写入同一份 KV，只有最后一块算首个输出 token |
 | CPU 解码槽 | `2×4×4`、连续调度时两个进程分别得到 1 窗和 2 窗 | 每个进程最多 4 槽，每槽持有独立历史，实际开始只有 3 个活跃槽 |
 
-[`plan`](../benchmarks/cpu/run.py) 用采样点区间分配工作。默认连续划分，也可交错分配。每个工作进程一次启动最多处理 30 窗，超过后再启动 CLI 并重新加载模型。[`worker`](../benchmarks/cpu/run.py) 传入临时 WAV、明确的 `MTD_*` 环境变量和命令行参数。C++ 在临时 WAV 内从零计时，Python [核对长度、结束标记和相对偏移](../benchmarks/cpu/run.py) 后替换为原录音的起点。交错调度也能恢复正确时间顺序。
+[`plan`](../benchmarks/cpu/run.py) 用采样点区间分配工作。默认连续划分，`--schedule interleave` 将相邻窗口轮流分给不同进程。`--schedule activity` 预读完整窗口，统计能量高于背景阈值的 20 毫秒帧数，再按帧数降序分配，每轮反转进程顺序。估计工作量不依赖标注，不足一窗的尾段保留在所属进程末尾。所有音频都会送进模型。
+
+每次启动 CLI 默认最多处理 30 窗，超过后再启动并重新加载模型。[`worker`](../benchmarks/cpu/run.py) 传入 WAV、明确的 `MTD_*` 环境变量和命令行参数。只有按原序处理整个文件时才能直接传入源 WAV。C++ 在临时 WAV 内从零计时，Python [核对长度、结束标记和相对偏移](../benchmarks/cpu/run.py) 后替换为原录音的起点，在匹配说话人之前恢复时间顺序。
 
 注意三个入口的默认值。直接运行 [`run.py`](../benchmarks/cpu/run.py) 为 1 进程 × 8 线程 × 1 槽，未指定 `--cam` 时保留局部编号。直接调用 [C++ CLI](../benchmarks/cpu/cpu_main.cpp) 默认 4 槽。[`benchmark.py`](../benchmarks/cpu/benchmark.py) 默认 2 进程 × 4 线程 × 4 槽，开启权重重排和 CAM++。另有 [`hf_cpu.py`](../benchmarks/cpu/hf_cpu.py#L24) 给 HF 加相同的分窗及声纹匹配，专用于公平对照。
 
