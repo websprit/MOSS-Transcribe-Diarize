@@ -4,6 +4,7 @@
 #include "ggml_extend.hpp"
 #include "ggml-cpu.h"
 #include "amx_model.hpp"
+#include "cpu_vnni.hpp"
 #include "encoder_i8.hpp"
 #include <cstdlib>
 #include <cstdio>
@@ -36,6 +37,9 @@ class Weights {
     Table raw, linear;
     mt::GgmlCtxPtr joined{mt::make_ctx(1024 * 1024, true)}, reordered{mt::make_ctx(1024 * 1024, true)};
     Buffer joins, packed;
+#ifdef MTD_VNNI_AVAILABLE
+    std::unordered_map<std::string, std::unique_ptr<VnniProjection>> decode;
+#endif
 #ifdef MTD_AMX_AVAILABLE
     std::unique_ptr<mtd_cpu::tiles::Stage> encoder, prefill;
 #endif
@@ -198,6 +202,23 @@ class Weights {
             }
         }
         linear["token_embd.weight"] = get("token_embd.weight");
+        if (option("MTD_VNNI_DECODE")) {
+#ifdef MTD_VNNI_AVAILABLE
+            require(!amx, "choose VNNI decode or the whole-model AMX layout");
+            for (const auto &item : linear) {
+                const auto &name = item.first;
+                if (name != "token_embd.weight" && name.compare(0, 10, "qwen3.blk.") != 0)
+                    continue;
+                auto *w = item.second;
+                require(w->type == GGML_TYPE_Q4_0 && w->ne[1] % 16 == 0,
+                        "VNNI decode needs Q4_0 text and vocabulary projections");
+                decode.emplace(name, std::make_unique<VnniProjection>(w));
+            }
+            require(decode.size() == size_t(cfg.text_layers * 4 + 1), "incomplete VNNI decode weights");
+#else
+            throw std::runtime_error("VNNI decode requires an AVX-512 VNNI build");
+#endif
+        }
         if (amx || repack)
             pack(amx);
     }
@@ -212,12 +233,32 @@ class Weights {
 #endif
         return ggml_mul_mat(ctx, mat(name), x);
     }
-    Tensor *text(Context *ctx, Tensor *w, Tensor *x) {
+    Tensor *text(Context *ctx, Tensor *w, Tensor *x, bool prompt, bool vocabulary = false) {
+#ifdef MTD_VNNI_AVAILABLE
+        if (!prompt && !decode.empty())
+            return decode.at(w->name)->project(ctx, x);
+#endif
 #ifdef MTD_AMX_AVAILABLE
-        if (prefill && x->ne[1] >= 16)
+        // Large decode batches must not be counted as prompt projections.
+        if (prompt && !vocabulary && prefill && x->ne[1] >= 16)
             return prefill->run(ctx, w, x);
 #endif
         return ggml_mul_mat(ctx, w, x);
+    }
+    void report_decode() const {
+#ifdef MTD_VNNI_AVAILABLE
+        if (decode.empty())
+            return;
+        uint64_t calls = 0, rows = 0;
+        size_t bytes = 0;
+        for (const auto &item : decode) {
+            calls += item.second->matrices();
+            rows += item.second->inputs();
+            bytes += item.second->bytes();
+        }
+        std::fprintf(stderr, "VNNI_DECODE matrices=%zu calls=%llu rows=%llu bytes=%zu\n",
+                      decode.size(), (unsigned long long)calls, (unsigned long long)rows, bytes);
+#endif
     }
 };
 } // namespace moss_cpu

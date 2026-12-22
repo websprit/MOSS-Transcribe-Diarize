@@ -12,15 +12,17 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from run import RESULT, SR, add_gqa_arg, copy_windows, gqa_evidence
+from run import RESULT, SR, add_decode_args, copy_windows, gqa_evidence, vnni_evidence
 
 
-def check(work, sample, threads, amx, paired_gqa=False):
+def check(work, sample, threads, amx, paired_gqa=False, vnni_decode=False):
     step = 30 * SR
     environment = {k: v for k, v in os.environ.items() if not k.startswith("MTD_")}
     environment.update(MTD_CPU_REPACK="1", MTD_THREADS=str(threads), MTD_DEVICE="cpu")
     if paired_gqa:
         environment["MTD_PAIRED_GQA"] = "1"
+    if vnni_decode:
+        environment["MTD_VNNI_DECODE"] = "1"
     if amx:
         environment.update(
             MTD_AMX_ENCODER="int8", MTD_AMX_PREFILL="int8", MTD_AMX_ATTN="1"
@@ -62,7 +64,9 @@ def check(work, sample, threads, amx, paired_gqa=False):
                 raise RuntimeError(
                     "Need two EOS results with the first slot shorter than its neighbor"
                 )
-            gqa_evidence(run.stderr, paired_gqa, sum(int(r[2]) for r in records))
+            generated = sum(int(r[2]) for r in records)
+            gqa_evidence(run.stderr, paired_gqa, generated)
+            vnni_evidence(run.stderr, vnni_decode, generated)
             a, b = json.loads(run.stdout)
             first.append((records[0][2], a["segments"]))
             others.append(b["segments"])
@@ -89,9 +93,9 @@ def main():
     parser.add_argument(
         "--amx", action="store_true", help="Use INT8 stage kernels and BF16 attention"
     )
-    add_gqa_arg(parser)
+    add_decode_args(parser)
     args = parser.parse_args()
-    check(args.work, args.sample, args.threads, args.amx, args.paired_gqa)
+    check(args.work, args.sample, args.threads, args.amx, args.paired_gqa, args.vnni_decode)
 
 
 if __name__ == "__main__":

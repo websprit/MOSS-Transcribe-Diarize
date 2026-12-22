@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from review import review
-from run import add_gqa_arg
+from run import add_decode_args, positive
 from sweep import parse_config
 
 HERE = Path(__file__).resolve().parent
@@ -90,6 +90,16 @@ def run(args, binary, model, backend):
         print(test.stdout, end="", flush=True)
         if test.returncode or "GQA_OK cases=24 values=196608 " not in test.stdout:
             raise RuntimeError("Paired GQA verification failed. " + test.stderr[-500:])
+    if args.vnni_decode:
+        test = subprocess.run(
+            [str(binary / "moss-kernel-bench"), "--check-vnni"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        print(test.stdout, end="", flush=True)
+        if test.returncode or "VNNI_OK cases=48 values=32640 " not in test.stdout:
+            raise RuntimeError("VNNI verification failed. " + test.stderr[-500:])
     if any(m != "baseline" for m in modes):
         test = subprocess.run(
             [str(binary / "moss-check-amx"), "--full"],
@@ -124,6 +134,8 @@ def run(args, binary, model, backend):
         "--repack",
         "--chunk-sec",
         str(args.chunk_sec),
+        "--group-chunks",
+        str(args.group_chunks),
         "--prefill",
         str(args.prefill),
         "--bwin",
@@ -143,6 +155,8 @@ def run(args, binary, model, backend):
         command.append("--static-kv")
     if args.paired_gqa:
         command.append("--paired-gqa")
+    if args.vnni_decode:
+        command.append("--vnni-decode")
     for workers, threads, slots in configs:
         command.extend(["--config", f"{workers}x{threads}x{slots}"])
     args.out.mkdir(parents=True, exist_ok=False)
@@ -211,6 +225,7 @@ def main(bundle=None):
     )
     parser.add_argument("--textgrid", type=Path)
     parser.add_argument("--chunk-sec", type=int, choices=(30, 60, 90, 120), default=60)
+    parser.add_argument("--group-chunks", type=positive, default=30)
     parser.add_argument("--prefill", type=int, default=512)
     parser.add_argument(
         "--bwin",
@@ -221,7 +236,7 @@ def main(bundle=None):
     )
     parser.add_argument("--kv", choices=("f16", "q8"), default="f16")
     parser.add_argument("--static-kv", action="store_true")
-    add_gqa_arg(parser)
+    add_decode_args(parser)
     parser.add_argument(
         "--schedule", choices=("contiguous", "interleave"), default="contiguous"
     )

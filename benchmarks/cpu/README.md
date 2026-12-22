@@ -43,6 +43,20 @@ cat "$WORK/hour/comparison.csv"
 
 优先看 `max_s`、`max_cer`、`max_cpcer`、`max_der` 和窗口异常数。10 分钟输入的等比例预算是 150 秒。只有满足输入、声纹和 8 个逻辑 CPU 等检查条件的整场数据才填写 `hour_within_900s`，另需核对供应商规格、实际内存、CPU 限额和输出质量。可用同名 `.TextGrid` 或 `--textgrid` 提供参考标注。未提供标注时错误率列为空。汇总只含数值和配置，子目录中的详细 JSON 含语音内容，请妥善保存。
 
+### AVX-512 VNNI 解码
+
+可选的 `--vnni-decode` 只处理逐词元解码。它保留原始 Q4_0 的四位系数、分块尺度和 ggml 的 Q8_0 激活量化，在内存中另存一份按 16 个输出通道交错的权重。28 层各有 4 个融合投影，再加共享词表，每生成一个非 EOS 词元就应处理 113 行。运行器逐进程核对矩阵数、调用数、行数和已打包字节数。与 `--amx-encoder`、`--amx-prefill`、`--amx-attn`、`--paired-gqa` 可组合。整模型 `--amx` 和 Q8_0 词表不支持该路径。
+
+每个进程支持 1 至 16 个解码槽。`--group-chunks` 控制每次加载模型后最多处理多少个窗口，默认 30。增加槽位和每组窗口数会改变内存占用及尾部负载。16 行的解码批次也会走解码分支。用同一个配置加减 `--vnni-decode` 做对照，比较 `decode_s`、`outer_wall_s` 和输出质量。
+
+```bash
+"$WORK/build/moss-kernel-bench" --check-vnni
+python "$BENCH/benchmark.py" "$WORK" meeting.wav "$WORK/vnni" \
+  --mode int8-int8 --amx-attn --paired-gqa --vnni-decode --config 1x8x16 --group-chunks 60
+```
+
+基准程序启用该选项时先执行数值自检。以独立反量化的双精度点积为参考，覆盖三种输入宽度、1 至 16 行、非均匀线程分区及零输入。非 AVX-512 VNNI 构建会明确拒绝此项。其余配置默认保持原计算方式。
+
 ### 可复现的依赖和权重
 
 构建脚本从公开的 [LocalAI moss-transcribe.cpp](https://github.com/localai-org/moss-transcribe.cpp/tree/190a569c13b4b247450f2fb3b2a431244e84833e) 和 [ggml](https://github.com/ggml-org/ggml/tree/eced84c86f8b012c752c016f7fe789adea168e1e) 固定提交导出源码，再构建本目录的 CPU 入口。若已有这两个提交的本地检出，设置 `MOSS_CPP_SOURCE` 指向带 `third_party/ggml` 子模块的检出目录。仅构建二进制可用 `MTD_NATIVE_AMX=ON bash "$BENCH/build.sh" "$WORK"`。

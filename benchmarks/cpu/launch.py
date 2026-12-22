@@ -104,6 +104,7 @@ def main(argv):
   check-int8
   check-amx [--full]
   check-gqa [--full | --bench THREADS REPEATS]
+  check-vnni
   compare input.wav /work/test [--mode baseline --mode int8-bf16]
   score transcript.json reference.TextGrid
   speaker-errors transcript.json reference.TextGrid
@@ -114,6 +115,7 @@ Use --amx-encoder int8 --amx-prefill bf16 to target only the two large matrix st
 Use --int8-encoder to test W7A8 projections with the supplied mixed model.
 Use --head-attn to test attention with one packed buffer per active head.
 Use --paired-gqa to share F16 K/V reads between decoder query pairs.
+Use --vnni-decode to accelerate Q4_0 decode on AVX-512 VNNI CPUs.
 MOSS_ISA=auto|avx2|avx512|amx chooses the executable. No external requests.""")
         return
     action, *args = argv
@@ -127,6 +129,7 @@ MOSS_ISA=auto|avx2|avx512|amx chooses the executable. No external requests.""")
         "check-int8",
         "check-amx",
         "check-gqa",
+        "check-vnni",
     ):
         raise SystemExit("Unknown command. Use --help.")
     if action == "speaker-errors":
@@ -168,8 +171,15 @@ MOSS_ISA=auto|avx2|avx512|amx chooses the executable. No external requests.""")
             )
         except ValueError as error:
             raise SystemExit(str(error)) from error
+    if (action == "check-vnni" or options(args, "--vnni-decode")) and isa == "avx2":
+        raise SystemExit("VNNI decode requires the AVX-512 or AMX binary")
     print(f"Linux amd64 executable: {isa}", file=sys.stderr)
     base = HERE / "bin" / isa
+    if action == "check-vnni":
+        if args or plain:
+            raise SystemExit("check-vnni does not accept arguments")
+        program = str(base / "moss-kernel-bench")
+        os.execv(program, [program, "--check-vnni"])
     if action == "compare":
         if plain:
             raise SystemExit("Use --mode baseline as the control for AMX comparison")

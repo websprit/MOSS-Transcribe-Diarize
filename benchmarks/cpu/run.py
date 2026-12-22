@@ -67,12 +67,36 @@ def copy_audio(src, dest, begin, end):
     copy_windows(src, dest, [(begin, end)])
 
 
-def add_gqa_arg(parser):
+def add_decode_args(parser):
     parser.add_argument(
         "--paired-gqa",
         action="store_true",
         help="Share each decoder K/V head between two queries. Requires --kv f16.",
     )
+    parser.add_argument(
+        "--vnni-decode",
+        action="store_true",
+        help="Run Q4_0 decoder projections with AVX-512 VNNI on x86.",
+    )
+
+
+def vnni_evidence(log, requested, generated):
+    # Each decode graph invokes four fused projections per layer plus
+    # the vocabulary. Prompt logits use the regular output projection.
+    lines = re.findall(r"^VNNI_DECODE.*$", log, re.MULTILINE)
+    if not requested and not lines:
+        return 0
+    steps = re.findall(r"^PROFILE_BATCH_SUMMARY decode_steps=(\d+) ", log, re.MULTILINE)
+    if requested and len(lines) == len(steps) == 1:
+        count = 28 * 4 + 1
+        rows = count * generated
+        calls = count * int(steps[0])
+        if (generated == 0) == (calls == 0) and calls <= rows and re.fullmatch(
+            rf"VNNI_DECODE matrices={count} calls={calls} rows={rows} bytes=[1-9]\d*",
+            lines[0],
+        ):
+            return rows
+    raise RuntimeError("Unexpected VNNI decode counts. Verify the CLI and Q4_0 model.")
 
 
 def gqa_evidence(log, requested, generated):
@@ -86,7 +110,7 @@ def gqa_evidence(log, requested, generated):
 
 
 def add_tile_args(parser):
-    add_gqa_arg(parser)
+    add_decode_args(parser)
     parser.add_argument(
         "--amx-attn",
         action="store_true",
@@ -111,7 +135,7 @@ def check_tile_args(parser, args):
     targeted = args.amx_encoder or args.amx_prefill or args.amx_attn
     if args.amx_attn and args.head_attn:
         parser.error("Choose --amx-attn or --head-attn")
-    if args.amx and (targeted or args.int8_encoder):
+    if args.amx and (targeted or args.int8_encoder or args.vnni_decode):
         parser.error("Use the whole-model --amx layout separately from custom kernels")
     if args.amx_encoder and args.int8_encoder:
         parser.error("Choose one encoder projection implementation")
@@ -237,6 +261,7 @@ def parse_run(log, stdout, intervals, args):
     summary = re.search(r"avg_active=([\d.]+) decode_time=([\d.]+)ms", log)
     if not summary and any(ch["generated"] for ch in chunks):
         raise RuntimeError("Missing decode timing")
+    generated = sum(ch["generated"] for ch in chunks)
     stats = {
         "start": intervals[0][0] / SR,
         "duration": sum(end - begin for begin, end in intervals) / SR,
@@ -248,9 +273,8 @@ def parse_run(log, stdout, intervals, args):
         "amx_stages": tile_evidence(log, args),
         "amx_attention_heads": head_count if args.amx_attn else 0,
         "head_attn": heads,
-        "gqa_pairs": gqa_evidence(
-            log, args.paired_gqa, sum(ch["generated"] for ch in chunks)
-        ),
+        "gqa_pairs": gqa_evidence(log, args.paired_gqa, generated),
+        "vnni_rows": vnni_evidence(log, args.vnni_decode, generated),
         "mean_active_slots": float(summary[1]) if summary else 0,
         "decode_s": float(summary[2]) / 1000 if summary else 0,
     }
@@ -272,6 +296,7 @@ def worker(lane, groups, total_frames, args, tmp):
         MTD_CPU_PROMPT_LIMIT=str(128 + 14 * args.chunk_sec),
         MTD_STATIC_KV=str(int(args.static_kv)),
         MTD_PAIRED_GQA=str(int(args.paired_gqa)),
+        MTD_VNNI_DECODE=str(int(args.vnni_decode)),
         MTD_PREFILL_CHUNK=str(args.prefill),
         MTD_WHISPER_BWIN=str(args.bwin),
         OMP_NUM_THREADS=str(args.threads),
@@ -331,10 +356,10 @@ def merge(chunks, links, anomalies=None):
             a, b = seg["start"], seg["end"]
             if not (math.isfinite(a) and math.isfinite(b)):
                 raise ValueError("Non-finite segment time")
-            if a < 0 or b > chunk["duration"] + 0.01 or b <= a:
+            lost = min(chunk["duration"], b) <= max(0, a)
+            if a < 0 or b > chunk["duration"] + 0.01 or lost:
                 counters["bad_timestamps"] += 1
                 if anomalies is not None:
-                    lost = min(chunk["duration"], b) <= max(0, a)
                     anomalies.append(
                         {
                             "chunk": idx,
@@ -428,6 +453,8 @@ def transcribe(args):
         "kv": args.kv,
         "static_kv": args.static_kv,
         "paired_gqa": args.paired_gqa,
+        "vnni_decode": args.vnni_decode,
+        "group_chunks": args.group_chunks,
         "max_new": args.max_new,
         "repack": args.repack,
         "amx": args.amx,
@@ -492,7 +519,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--logs", type=Path)
     parser.add_argument("--threads", type=positive, default=8)
-    parser.add_argument("--slots", type=int, choices=range(1, 9), default=1)
+    parser.add_argument("--slots", type=int, choices=range(1, 17), default=1)
     parser.add_argument("--workers", type=positive, default=1)
     parser.add_argument(
         "--schedule",

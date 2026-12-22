@@ -32,6 +32,7 @@ from run import (
     parse_run,
     plan,
     tile_evidence,
+    vnni_evidence,
 )
 from speaker import WIN, CamPlus, clean_audio, cluster, fbank, windows
 from sweep import stage_times
@@ -265,6 +266,35 @@ esac
         )
         self.assertEqual(kernel_args(["--vocab"]), ["1", "5", "vocab"])
 
+    def test_decode_batches_and_evidence(self):
+        from argparse import ArgumentTypeError
+        from decode_replay import replay
+        from sweep import parse_config
+
+        self.assertEqual(parse_config("1x8x16"), (1, 8, 16))
+        self.assertEqual(replay([2] * 16, 16), (2, 32, 32 * 896))
+        for slots in ("00", "0", "01", "17", "100"):
+            with self.assertRaises(ArgumentTypeError):
+                parse_config(f"1x8x{slots}")
+        with self.assertRaises(ValueError):
+            replay([1] * 20, 17)
+        summary = "PROFILE_BATCH_SUMMARY decode_steps=3 avg_active=1.6667 decode_time=34.5ms\n"
+        evidence = "VNNI_DECODE matrices=113 calls=339 rows=565 bytes=32\n"
+        self.assertEqual(vnni_evidence(summary + evidence, True, 5), 565)
+        self.assertEqual(vnni_evidence(summary, False, 5), 0)
+        with self.assertRaises(RuntimeError):
+            vnni_evidence(summary + evidence, False, 5)
+        for e in (
+            "",
+            evidence * 2,
+            evidence.replace("113", "112"),
+            evidence.replace("339", "338"),
+            evidence.replace("565", "564"),
+            evidence.replace("32", "0"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "VNNI"):
+                vnni_evidence(summary + e, True, 5)
+
     def test_attention_isolation(self):
         from benchmark import main
 
@@ -289,6 +319,11 @@ esac
                 "2",
                 "--static-kv",
                 "--paired-gqa",
+                "--vnni-decode",
+                "--group-chunks",
+                "60",
+                "--config",
+                "1x8x16",
             ]
             with (
                 patch.object(sys, "argv", argv),
@@ -296,18 +331,26 @@ esac
                 patch("benchmark.review", return_value=[]),
             ):
                 launch.return_value = SimpleNamespace(
-                    stdout="GQA_OK cases=24 values=196608 \nAMX_OK engine=simulation ",
+                    stdout=(
+                        "GQA_OK cases=24 values=196608 \n"
+                        "VNNI_OK cases=48 values=32640 \nAMX_OK engine=simulation "
+                    ),
                     returncode=0,
                 )
                 main()
-            gqa, amx, control, attention, both = [
+            gqa, vnni, amx, control, attention, both = [
                 c.args[0] for c in launch.call_args_list
             ]
             self.assertEqual(Path(gqa[0]).name, "moss-check-gqa")
+            self.assertEqual(Path(vnni[0]).name, "moss-kernel-bench")
+            self.assertEqual(vnni[1], "--check-vnni")
             self.assertEqual(Path(amx[0]).name, "moss-check-amx")
             for command in (control, attention, both):
                 self.assertIn("--static-kv", command)
                 self.assertIn("--paired-gqa", command)
+                self.assertIn("--vnni-decode", command)
+                self.assertIn("1x8x16", command)
+                self.assertEqual(command[command.index("--group-chunks") + 1], "60")
                 self.assertEqual(command[command.index("--bwin") + 1], "2")
             self.assertNotIn("--simulate-amx", control)
             self.assertNotIn("--amx-attn", control)
@@ -410,6 +453,16 @@ esac
         paired = dict(doc, profile={"paired_gqa": True}, runs=[{"gqa_pairs": 224 * 5}])
         paired_row = dict(row, paired_gqa=True, kv="f16")
         self.assertEqual(audit(paired, paired_row), stats)
+        vnni = dict(doc, profile={"vnni_decode": True}, runs=[{"vnni_rows": 565}])
+        vnni_row = dict(row, vnni_decode=True)
+        self.assertEqual(audit(vnni, vnni_row), stats)
+        for output, measurement in (
+            (doc, vnni_row),
+            (vnni, row),
+            (dict(vnni, runs=[{"vnni_rows": 564}]), vnni_row),
+        ):
+            with self.assertRaisesRegex(ValueError, "VNNI"):
+                audit(output, measurement)
         for output, measurement in (
             (paired, row),
             (doc, paired_row),
@@ -702,6 +755,7 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
             amx_attn=False,
             head_attn=False,
             paired_gqa=False,
+            vnni_decode=False,
             chunk_sec=60,
             threads=4,
         )
@@ -807,6 +861,13 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
         self.assertEqual((len(linked), counts["bad_timestamps"]), (1, 2))
         self.assertEqual([w["action"] for w in warnings], ["clipped", "dropped"])
         self.assertEqual(warnings[1]["text"], "越界")
+        # An interval entirely beyond the cut may be shorter than the
+        # timestamp rounding tolerance. It still counts as a dropped segment.
+        chunks[0]["segments"] = [dict(seg, start=2, end=2.009)]
+        warnings = []
+        linked, counts = merge(chunks, None, warnings)
+        self.assertEqual((linked, counts["bad_timestamps"]), ([], 1))
+        self.assertEqual(warnings[0]["action"], "dropped")
 
     def test_clean_windows_and_mel(self):
         signal = np.arange(4 * SR, dtype=np.int16)

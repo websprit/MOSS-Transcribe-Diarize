@@ -17,7 +17,7 @@ from run import add_tile_args, check_tile_args
 
 
 def parse_config(text):
-    if not re.fullmatch(r"[1-9]\d*x[1-9]\d*x[1-8]", text):
+    if not re.fullmatch(r"[1-9]\d*x[1-9]\d*x(?:[1-9]|1[0-6])", text):
         raise argparse.ArgumentTypeError("expected WORKERSxTHREADSxSLOTS, e.g. 2x8x4")
     return tuple(map(int, text.split("x")))
 
@@ -118,6 +118,8 @@ def commands(args, groups):
             argv.append("--static-kv")
         if args.paired_gqa:
             argv.append("--paired-gqa")
+        if args.vnni_decode:
+            argv.append("--vnni-decode")
         if args.cam:
             argv += ["--cam", str(args.cam), "--link", "offline"]
             argv += [
@@ -328,6 +330,8 @@ def main():
                 "amx_prefill": args.amx_prefill,
                 "amx_attn": args.amx_attn,
                 "paired_gqa": args.paired_gqa,
+                "vnni_decode": args.vnni_decode,
+                "group_chunks": args.group_chunks,
                 "simulate_amx": args.simulate_amx,
                 "median_s": elapsed,
                 "min_s": min(r["outer_wall_s"] for r in rows),

@@ -25,8 +25,8 @@ FRAME_COUNT = 60 * SR
 
 def replay(lengths, slots):
     """Return graph calls, live rows and summed padded context lengths."""
-    if type(slots) is not int or not 1 <= slots <= 8:
-        raise ValueError("Choose 1 to 8 decoder slots")
+    if type(slots) is not int or not 1 <= slots <= 16:
+        raise ValueError("Choose 1 to 16 decoder slots")
     if any(type(n) is not int or not 0 <= n <= 5120 for n in lengths):
         raise ValueError("Expected per-window generated token counts in 0..5120")
     # Prefill predicts the first token. An immediate EOS never enters decode.

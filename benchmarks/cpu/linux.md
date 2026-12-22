@@ -64,6 +64,8 @@ bash verify-8vcpu.sh moss-cpu-sample/meeting.wav decode-ggml
 bash verify-8vcpu.sh moss-cpu-sample/meeting.wav decode-paired --paired-gqa
 ```
 
+支持 AVX-512 VNNI 的新构建可以通过 `docker run --rm --network none moss-cpu:8vcpu check-vnni` 自检。解码对照命令可追加 `--vnni-decode`。它使用混合模型的 Q4_0 语言层和 Q4_0 词表。逐词元解码最多支持 16 槽，`--group-chunks` 控制单进程每次加载后连续处理的窗口数。完整参数与计数见[源码说明](README.md#avx-512-vnni-解码)。
+
 比较两个输出目录内的 `bench/stages.csv` 和 `bench/summary.csv`。`--compare` 中添加 `--paired-gqa` 会对所有模式生效。它无法与 `--kv q8` 同时使用。具体收益受到缓存、内存通道和有效批大小影响。即使内核用时下降，如果选字不同导致总用时增加或质量变差，也应重新权衡。
 
 ### 在同一台实例上测试编码优化

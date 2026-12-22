@@ -8,6 +8,7 @@
 #include "encoder_attention.hpp"
 #include "amx_projection.hpp"
 #include "amx_attention.hpp"
+#include "cpu_vnni.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -329,12 +330,95 @@ static void encoder_suite(ggml_backend_t cpu, int repeats, bool integer, bool by
     }
 }
 
+// Compare the decode projection to a scalar dot product of independently
+// dequantized Q4_0 and Q8_0 rows, including partial blocks of eight slots.
+static int check_vnni(ggml_backend_t cpu) {
+#ifdef MTD_VNNI_AVAILABLE
+    int cases = 0, values = 0;
+    double max_abs = 0, error = 0, magnitude = 0;
+    std::mt19937 rng(174);
+    std::normal_distribution<float> normal(0.f, .125f);
+    for (int width : {1024, 2048, 3072}) {
+        // Five channel groups exercise uneven task partitioning.
+        constexpr int n = 80;
+        auto *weights = ggml_init({1024 * 1024, nullptr, false});
+        auto *w = ggml_new_tensor_2d(weights, GGML_TYPE_Q4_0, width, n);
+        std::vector<float> matrix(n * width);
+        for (auto &v : matrix)
+            v = normal(rng);
+        std::fill_n(matrix.begin(), 32, 0.f);
+        if (ggml_quantize_chunk(w->type, matrix.data(), w->data, 0, n, width, nullptr) != ggml_nbytes(w))
+            return 4;
+        ggml_get_type_traits(w->type)->to_float(w->data, matrix.data(), matrix.size());
+        moss_cpu::VnniProjection projection(w);
+        if (projection.bytes() != ggml_nbytes(w))
+            return 4;
+        for (int rows = 1; rows <= 16; rows++) {
+            ggml_backend_cpu_set_n_threads(cpu, rows == 1 ? 1 : (rows % 2 ? 4 : 8));
+            auto *ctx = ggml_init({4 * 1024 * 1024, nullptr, false});
+            auto *x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, rows);
+            auto *input = static_cast<float *>(x->data);
+            for (int i = 0; i < rows * width; i++)
+                input[i] = normal(rng);
+            if (rows > 1)
+                std::fill_n(input + width, width, 0.f);
+            // Force both signs and check the zero-point correction.
+            std::fill_n(input, 32, rows % 2 ? -1.f : 1.f);
+            auto *y = projection.project(ctx, x);
+            auto *g = ggml_new_graph(ctx);
+            ggml_build_forward_expand(g, y);
+            if (ggml_backend_graph_compute(cpu, g) != GGML_STATUS_SUCCESS)
+                return 4;
+            auto *out = static_cast<const float *>(y->data);
+            std::vector<uint16_t> q(ggml_row_size(GGML_TYPE_Q8_0, width) / 2);
+            std::vector<float> decoded(width);
+            for (int i = 0; i < rows; i++) {
+                ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float(input + i * width, q.data(), width);
+                ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(q.data(), decoded.data(), width);
+                for (int j = 0; j < n; j++) {
+                    double ref = 0;
+                    for (int l = 0; l < width; l++)
+                        ref += double(matrix[j * width + l]) * decoded[l];
+                    double d = std::abs(ref - out[i * n + j]);
+                    if (!std::isfinite(d) || d > 1e-5 * (1. + std::abs(ref)))
+                        return 4;
+                    error += d * d;
+                    magnitude += ref * ref;
+                    max_abs = std::max(max_abs, d);
+                    ++values;
+                }
+            }
+            ggml_free(ctx);
+            ++cases;
+        }
+        if (projection.matrices() != 16 || projection.inputs() != 136)
+            return 4;
+        ggml_free(weights);
+    }
+    if (!(magnitude > 0) || error > magnitude * 1e-10)
+        return 4;
+    std::printf("VNNI_OK cases=%d values=%d max_abs=%.9g relative_l2=%.9g\n", cases, values, max_abs,
+                std::sqrt(error / magnitude));
+    return 0;
+#else
+    (void)cpu;
+    std::fprintf(stderr, "VNNI decode requires an AVX-512 VNNI build\n");
+    return 3;
+#endif
+}
+
 int main(int argc, char **argv) {
     int threads = argc > 1 ? std::max(1, std::atoi(argv[1])) : 1;
     int repeats = argc > 2 ? std::max(1, std::atoi(argv[2])) : 5;
     auto cpu = ggml_backend_cpu_init();
     if (!cpu)
         return 2;
+    if (argc == 2 && std::strcmp(argv[1], "--check-vnni") == 0) {
+        int status = check_vnni(cpu);
+        ggml_backend_free(cpu);
+        ggml_quantize_free();
+        return status;
+    }
     bool encoder = false;
     bool vocab = false;
     bool integer = false;

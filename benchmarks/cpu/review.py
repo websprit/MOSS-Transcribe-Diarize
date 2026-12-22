@@ -54,6 +54,13 @@ def audit(meeting, measurement):
         != (measurement["generated"] * 28 * 8 if paired else 0)
     ):
         raise ValueError("Inconsistent paired GQA execution")
+    vnni = bool(measurement.get("vnni_decode"))
+    if (
+        vnni != bool(meeting.get("profile", {}).get("vnni_decode"))
+        or sum(r.get("vnni_rows", 0) for r in meeting.get("runs", []))
+        != (measurement["generated"] * 113 if vnni else 0)
+    ):
+        raise ValueError("Inconsistent VNNI decode execution")
     # A single large error at a cut is more concerning than a few frame
     # rounding errors. Use original times here, before the merge clipped them.
     overshoot = None
@@ -140,7 +147,10 @@ def review(folder, number):
     for line in (base / "measurements.jsonl").read_text().splitlines():
         row = json.loads(line)
         name, trial = row["config"], row["trial"]
-        if not re.fullmatch(r"[1-9]\d*x[1-9]\d*x[1-8]", name) or type(trial) is not int:
+        if (
+            not re.fullmatch(r"[1-9]\d*x[1-9]\d*x(?:[1-9]|1[0-6])", name)
+            or type(trial) is not int
+        ):
             raise ValueError("Invalid run identifier")
         if trial not in range(1, plan["repeats"] + 1) or (name, trial) in samples:
             raise ValueError("Unexpected or duplicate measurement")
@@ -166,6 +176,8 @@ def review(folder, number):
             "kv",
             "static_kv",
             "paired_gqa",
+            "vnni_decode",
+            "group_chunks",
             "int8_encoder",
             "head_attn",
             "amx",

@@ -130,7 +130,7 @@ class Graph {
         auto *x = input;
         for (int i = 0; i < c.text_layers; i++) {
             auto p = text_name(i);
-            auto dense = [&](Tensor *h, const char *key) { return w.text(ctx, w.mat(p + key), h); };
+            auto dense = [&](Tensor *h, const char *key) { return w.text(ctx, w.mat(p + key), h, prompt); };
             auto *fused = dense(norm(x, p + "attn_norm.weight"), "attn_qkv.weight");
             auto slice = [&](int start, int width) {
                 return ggml_cont(
@@ -168,7 +168,8 @@ class Graph {
         if (output) {
             if (prompt)
                 x = ggml_view_2d(ctx, x, hidden, 1, x->nb[1], (rows - 1) * x->nb[1]);
-            auto *scores = ggml_mul_mat(ctx, w.mat("token_embd.weight"), norm(x, "qwen3.output_norm.weight"));
+            auto *scores = w.text(ctx, w.mat("token_embd.weight"), norm(x, "qwen3.output_norm.weight"),
+                                  prompt, true);
             prediction = ggml_custom_4d(ctx, GGML_TYPE_I32, scores->ne[1], 1, 1, 1, &scores, 1, greedy,
                                         GGML_N_TASKS_MAX, nullptr);
             ggml_set_output(prediction);

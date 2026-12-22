@@ -59,7 +59,7 @@ struct Args {
             else
                 throw std::invalid_argument("unknown argument " + arg);
         }
-        require(seconds >= 1 && seconds <= 240 && slots >= 1 && slots <= 8 && max_new >= 1 && max_new <= 5120,
+        require(seconds >= 1 && seconds <= 240 && slots >= 1 && slots <= 16 && max_new >= 1 && max_new <= 5120,
                 "out-of-range chunk, slot or generation limit");
     }
 };
@@ -168,6 +168,7 @@ int transcribe(int argc, char **argv) {
         ++steps;
     }
     decoder.report_gqa();
+    w.report_decode();
     std::fprintf(stderr, "PROFILE_BATCH_SUMMARY decode_steps=%zu avg_active=%.4f decode_time=%.3fms\n", steps,
                  steps ? double(rows) / steps : 0., decode_ms);
     std::fprintf(stderr, "PROFILE_MEETING [slots=%d kv=%s] chunks=%zu\n", a.slots,
