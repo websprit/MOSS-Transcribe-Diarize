@@ -1,8 +1,12 @@
 """Tiny tests for splitting, runtime guardrails, speaker mapping and metrics."""
 
 import hashlib
+import io
 import json
+import os
+import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 import wave
@@ -34,6 +38,76 @@ from sweep import stage_times
 
 
 class CpuTests(unittest.TestCase):
+    def test_image_ids_survive_platform_export(self):
+        from image_ids import image_ids
+
+        def put(tar, obj, name=None):
+            data = json.dumps(obj).encode()
+            sha = hashlib.sha256(data).hexdigest()
+            info = tarfile.TarInfo(name or f"blobs/sha256/{sha}")
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+            return "sha256:" + sha
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "image.tar"
+            for platform in ("amd64", "arm64"):
+                with tarfile.open(path, "w") as tar:
+                    config = put(tar, {"os": "linux", "architecture": platform})
+                    manifest = put(tar, {"config": {"digest": config}})
+                    index = put(tar, {"manifests": [{"digest": manifest}]})
+                    put(tar, {"manifests": [{"digest": index}]}, "index.json")
+                    put(
+                        tar, [{"Config": "blobs/sha256/" + config[7:]}], "manifest.json"
+                    )
+                if platform == "amd64":
+                    self.assertEqual(set(image_ids(path)), {config, manifest, index})
+                else:
+                    with self.assertRaises(ValueError):
+                        image_ids(path)
+
+    def test_image_load_requires_matching_id(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            verify = folder / "verify.sh"
+            verify.write_bytes(Path(__file__).with_name("verify-8vcpu.sh").read_bytes())
+            docker = folder / "docker"
+            docker.write_text("""#!/usr/bin/env bash
+case "$1" in
+    image) [[ -f loaded && "$3" == "$RESTORED" ]] ;;
+    load) touch loaded ;;
+    run) echo "$@" ;;
+    *) exit 99 ;;
+esac
+""")
+            docker.chmod(0o700)
+            config, manifest, index = ("sha256:" + s * 64 for s in "abc")
+            ids = folder / "moss-cpu-8vcpu.id"
+            ids.write_text(f"{manifest}\n{config}\n")
+
+            def check(restored):
+                return subprocess.run(
+                    ["bash", str(verify), "--check-amx"],
+                    cwd=folder,
+                    check=False,
+                    env={
+                        **os.environ,
+                        "PATH": f"{temp}:" + os.environ["PATH"],
+                        "RESTORED": restored,
+                    },
+                    capture_output=True,
+                    text=True,
+                )
+
+            for expected in [config, manifest]:
+                result = check(expected)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(expected, result.stdout)
+                (folder / "loaded").unlink()
+            self.assertNotEqual(check(index).returncode, 0)
+            ids.write_text("moss-cpu:8vcpu\n")
+            self.assertNotEqual(check(config).returncode, 0)
+
     def test_amx_frontend(self):
         self.assertTrue(requires_amx("compare", []))
         self.assertTrue(requires_amx("run", ["--amx-attn"]))

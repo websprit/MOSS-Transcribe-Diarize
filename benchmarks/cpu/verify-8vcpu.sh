@@ -10,17 +10,40 @@ if [[ ${1:-} != --check-amx && $# -lt 2 ]]; then
   exit 2
 fi
 base=$(cd "$(dirname "$0")" && pwd)
-image=moss-cpu:8vcpu
-if [ -s "$base/moss-cpu-8vcpu.id" ]; then
-  image=$(cat "$base/moss-cpu-8vcpu.id")
-  if ! [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-    echo "Unexpected image ID in moss-cpu-8vcpu.id" >&2
+# The classic image store and containerd may address the same exported
+# platform by different digests. Only use IDs derived from the saved archive.
+ids="$base/moss-cpu-8vcpu.id"
+candidates=(moss-cpu:8vcpu)
+if [[ -e "$ids" ]]; then
+  candidates=()
+  while IFS= read -r id || [[ -n "$id" ]]; do
+    if ! [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+      echo "Unexpected image ID in moss-cpu-8vcpu.id" >&2
+      exit 2
+    fi
+    candidates+=("$id")
+  done < "$ids"
+  if [[ ${#candidates[@]} -eq 0 ]]; then
+    echo "Empty image ID file" >&2
     exit 2
   fi
 fi
-if ! docker image inspect "$image" >/dev/null 2>&1; then
+find_loaded_image() {
+  local candidate
+  for candidate in "${candidates[@]}"; do
+    if docker image inspect "$candidate" >/dev/null 2>&1; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+if ! image=$(find_loaded_image); then
   docker load -i "$base/moss-cpu-8vcpu.tar"
-  docker image inspect "$image" >/dev/null
+  if ! image=$(find_loaded_image); then
+    echo "Loaded image does not match the exported IDs. Check the archive and ID file." >&2
+    exit 1
+  fi
 fi
 if [[ ${1:-} == --check-amx ]]; then
   exec docker run --rm --pull never --platform linux/amd64 --network none \

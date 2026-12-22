@@ -21,6 +21,8 @@ bash verify-8vcpu.sh moss-cpu-sample/meeting.wav compare \
   --config 1x4x4 --config 1x8x4 --config 2x4x4 --config 1x8x8
 ```
 
+离线包的 `moss-cpu-8vcpu.id` 可包含多行，每行一个可用的镜像 ID。校验器只接受与该归档匹配的 ID。若加载后仍然报错，先核对 `sha256sum -c SHA256SUMS`，确保镜像 tar、ID 文件和验证脚本来自同一批导出。
+
 默认只跑一轮 `2x4x4`，60 秒连续分窗，编码器及适配器 Q8_0，解码器和词表 Q4_0，F16 KV，CPU 权重重排。声纹阶段在语音识别结束后启动 8 个单线程任务，按整场聚类。直接调用源码里的 `run.py` 和 `sweep.py` 时，须显式设置 `--cam-workers 8 --cam-threads 1` 才与镜像一致。
 
 10 分钟在 150 秒内完成才满足等比例预算。建议先复测 120 秒以内的配置，给业务音频和云机波动留约两成余量。改变内核会影响数值，选最快配置时一起看 CER、cpCER 和 DER。旁边有同名 `.TextGrid` 标注文件时，脚本会自动挂载并在计时后评分。录音、结果都只保存在本地。

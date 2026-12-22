@@ -208,11 +208,13 @@ docker run --rm --platform linux/amd64 -v "$WORK/linux:/bundle" \
   -r /bundle/requirements-linux.txt -d /bundle/wheels
 docker build --network none --platform linux/amd64 -t moss-cpu:8vcpu "$WORK/linux"
 docker save -o "$WORK/moss-cpu-8vcpu.tar" moss-cpu:8vcpu
-docker image inspect --format '{{.Id}}' moss-cpu:8vcpu > "$WORK/moss-cpu-8vcpu.id"
+python "$BENCH/image_ids.py" "$WORK/moss-cpu-8vcpu.tar" > "$WORK/moss-cpu-8vcpu.id"
 cp "$BENCH/verify-8vcpu.sh" "$BENCH/review.py" "$WORK/"
 ```
 
 [镜像内运行及 8 vCPU 验收](linux.md)。原生部署请让选择器根据实际硬件选指令集。仅在支持 AVX2 转译的 OrbStack 上做功能测试时，容器的 CPU flags 可能缺失，可显式使用 `-e MOSS_TRANSLATED_TEST=1`。该模式强制 AVX2，不得将耗时作为云机原生数据。
+
+打包时从最终的 tar 提取 Linux amd64 镜像对应的配置、清单和索引摘要。重新载入后，Docker 使用的 ID 可能和构建时不同，按平台导出时尤其容易遇到。若重新导出 tar，先用上面的 `image_ids.py` 更新同目录的 ID 文件。脚本兼容之前仅有一行的 ID 文件。
 
 将 `verify-8vcpu.sh` 与导出的 `moss-cpu-8vcpu.tar`、`moss-cpu-8vcpu.id` 放在同一目录，可直接用 `bash verify-8vcpu.sh meeting.wav new-result`，默认测试一次 2×4×4。脚本按 ID 复用已载入的镜像，缺少 ID 文件时按标签选择。默认带 `--pin --smt`，传 `--no-pin` 可取消绑核。`--cores` 显式指定次序时自动用 `--pin`。同名 `.TextGrid` 会自动挂载并在计时结束后评分。结果保存在 `new-result/bench/`。测试镜像离线启动，不连接任何云厂商 API。
 
