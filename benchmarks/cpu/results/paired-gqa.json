@@ -1,0 +1,189 @@
+{
+  "commit": "c3a9992ec432fa9e4d26e9c60d2a2bc9e4b6611f",
+  "scope": "Single-token F16 grouped-query attention, two queries per KV head. No native Xeon timings.",
+  "checks": {
+    "m3_max_software_build": {
+      "cases": 24,
+      "values": 196608,
+      "max_abs": 9.85914988e-07,
+      "simd_floats": 4
+    },
+    "m3_max_gqa_asan_ubsan": {
+      "cases": 24,
+      "values": 196608,
+      "max_abs": 9.85914988e-07,
+      "simd_floats": 4
+    },
+    "linux_amd64_avx2_translated": {
+      "cases": 24,
+      "values": 196608,
+      "max_abs": 9.85914988e-07,
+      "simd_floats": 8
+    },
+    "epyc_7551_avx2": {
+      "cases": 24,
+      "values": 196608,
+      "max_abs": 9.85914988e-07,
+      "simd_floats": 8
+    },
+    "bochs_sapphire_rapids_avx512": {
+      "cases": 24,
+      "values": 196608,
+      "max_abs": 9.85914988e-07,
+      "simd_floats": 16,
+      "probe_candidate": true,
+      "guest_cpus": 1,
+      "xfd_first_use": 6,
+      "amx_projections": 135,
+      "amx_attention": 6
+    }
+  },
+  "build": {
+    "mixed_gguf_sha256": "65f434a69a21ae36e000f1d408588ef0dba129417fe6d54090b50cc429cd59ca",
+    "bin_sha256": {
+      "avx2": {
+        "moss-transcribe": "032d858c3908f0bd4a41d312537a7f19cd7aaeecd14dab56e5e62b20a49d1300",
+        "moss-check-gqa": "54b9abee87d693c6f3d9d552fc3400abb5a126da72f2c2d51be00c33fbedd555",
+        "moss-check-amx": "aba9c299b22deadf3f6bfb9c2618912640fc48eec0ac0a528639bcc3b97b3e9a"
+      },
+      "avx512": {
+        "moss-transcribe": "78de76b765dcf034e476d78d372e2f32a329f1d993eb5bba3e07cda816590619",
+        "moss-check-gqa": "c56d9dad93a9bdd950792ef8bb361d250ab345636df1627c864ae10997f00567",
+        "moss-check-amx": "aba9c299b22deadf3f6bfb9c2618912640fc48eec0ac0a528639bcc3b97b3e9a"
+      },
+      "amx": {
+        "moss-transcribe": "dddb693ec324043ab8f2d319ccd8d7128f6d904d3a6d0ec2cd63db7460b97545",
+        "moss-check-gqa": "2160f6779e7b920053e8aa152e371f1520d84ba71e7f01e60bad3ad5c05dc222",
+        "moss-check-amx": "c39cdc6ffc0aa6da012785abeefad50834153c2137c4a9323eaec054a1f30a70"
+      }
+    },
+    "archive_sha256": "10c82eb424ccfd832a5e8025f6738ac8dc8c0b156bd27346933014fea0abfba6",
+    "image_ids": [
+      "sha256:30d8e4d9a07c00fa012cf816ca9e7865038bfadc25498718c6acfceb8d2cdeb3",
+      "sha256:a440bf342f38ad98dc4bf58aa8deaf169670b9351d5d94a5f8fc08a76b04c69d"
+    ]
+  },
+  "archive_restore": {
+    "host_asset_mode": "0600",
+    "in_image_asset_mode": "0444",
+    "build_verification_uid": 10001,
+    "target_previously_absent": true,
+    "translated_avx2": true,
+    "amx_refused": true,
+    "input": "m0_30s",
+    "audio_s": 30,
+    "generated": 132,
+    "complete_eos": 1,
+    "gqa_pairs": 29568
+  },
+  "slot_isolation": {
+    "first_slot_tokens": 115,
+    "neighbor_tokens": [
+      132,
+      173
+    ],
+    "first_slot_segments": 3,
+    "host_passed": true,
+    "simulated_amx_passed": true
+  },
+  "epyc_7551": {
+    "threads": 1,
+    "repeats_per_group": 9,
+    "groups": 5,
+    "wall_s": 31.224,
+    "cpu_s": 31.156,
+    "guest_steal_pct": 37.2
+  },
+  "m0_600s": [
+    {
+      "trial": "control",
+      "sample": "m0_600s",
+      "environment": "other_platform",
+      "config": "2x4x4",
+      "kv": "f16",
+      "paired_gqa": false,
+      "amx_encoder": null,
+      "amx_prefill": null,
+      "amx_attn": false,
+      "generated": 3542,
+      "complete_eos": 10,
+      "segments": 109,
+      "output_speakers": 4,
+      "empty_chunks": 0,
+      "bad_timestamps": 0,
+      "dropped_segments": 0,
+      "unmatched_segments": 0,
+      "cer": 14.874,
+      "cpcer": 14.316,
+      "der": 11.049,
+      "gqa_pairs": 0,
+      "encoder_projection_calls": 0,
+      "prefill_projection_calls": 0,
+      "amx_heads": 0,
+      "wall_s": 42.9988,
+      "encode_s": 21.9874,
+      "prefill_s": 5.6155,
+      "decode_s": 13.9616,
+      "speaker_merge_s": 1.037,
+      "other_s": 0.3973
+    },
+    {
+      "trial": "pair",
+      "sample": "m0_600s",
+      "environment": "other_platform",
+      "config": "2x4x4",
+      "kv": "f16",
+      "paired_gqa": true,
+      "amx_encoder": null,
+      "amx_prefill": null,
+      "amx_attn": false,
+      "generated": 3573,
+      "complete_eos": 10,
+      "segments": 111,
+      "output_speakers": 4,
+      "empty_chunks": 0,
+      "bad_timestamps": 0,
+      "dropped_segments": 0,
+      "unmatched_segments": 0,
+      "cer": 14.959,
+      "cpcer": 14.402,
+      "der": 11.221,
+      "gqa_pairs": 800352,
+      "encoder_projection_calls": 0,
+      "prefill_projection_calls": 0,
+      "amx_heads": 0,
+      "wall_s": 48.3514,
+      "encode_s": 26.187,
+      "prefill_s": 6.8744,
+      "decode_s": 13.7394,
+      "speaker_merge_s": 1.1612,
+      "other_s": 0.3894
+    },
+    {
+      "trial": "simulated",
+      "sample": "m0_600s",
+      "environment": "tile_simulation",
+      "config": "2x4x4",
+      "kv": "f16",
+      "paired_gqa": true,
+      "amx_encoder": "int8",
+      "amx_prefill": "int8",
+      "amx_attn": true,
+      "generated": 3518,
+      "complete_eos": 10,
+      "segments": 109,
+      "output_speakers": 4,
+      "empty_chunks": 0,
+      "bad_timestamps": 0,
+      "dropped_segments": 0,
+      "unmatched_segments": 0,
+      "cer": 14.916,
+      "cpcer": 14.402,
+      "der": 11.1,
+      "gqa_pairs": 788032,
+      "encoder_projection_calls": 1920,
+      "prefill_projection_calls": 2240,
+      "amx_heads": 7680
+    }
+  ]
+}

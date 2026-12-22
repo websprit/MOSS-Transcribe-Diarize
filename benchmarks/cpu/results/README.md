@@ -10,7 +10,9 @@
 - [三场会议复测](amx-meetings.csv)按 m0、m2、m3 的前 600 秒列出 20、6、6 组原始计数。首场与上一项重合。合并同一方案时对分子分母分别求和，依次计算 `edits / units`、`speaker_edits / units` 和 `der_error_s / speech_s`。
 - [说话人错误分解](amx-speaker-errors.csv)与上表逐行配对。`missed_s`、`false_alarm_s`、`confusion_s` 相加为 `der_error_s`。`local_missed_s` 是固定时间和局部标签、每个局部标签只能对应一个全场编号时必然保留的漏检量，已含在 `missed_s` 内。`overlap_s` 统计多人重叠的墙钟秒，`local_missed_during_overlap_s` 统计其间缺失的说话人秒，可能大于墙钟秒。[计算方法](../speaker_errors.py)。
 - [解码调度回放](amx-decode-replay.csv)基于公开版仿真对 L_ZH_055 的 60 窗输出长度，比较 1 或 2 个进程、1 到 8 个槽和两种调度。GB 各列按逻辑矩阵大小汇总，详见[解码回放](../../../docs/amx.md)。
-- [端到端功能验证](amx-integration.json)包括 10 个用例、Linux amd64 与 macOS arm64 转换得到的相同权重校验值、三个 Linux 推理程序、离线镜像恢复和 Kubernetes 检查。`other_platform` 是 M3 Max 原生 CPU，`tile_simulation` 为同宿主机的 AMX 软件仿真，`translation` 为 OrbStack 的 Linux amd64 AVX2。转译 600 秒和 3,600 秒的任务在前一镜像上启动，CLI 与最终归档逐字节一致，镜像 ID 分开记录。
+- [端到端功能验证](amx-integration.json)包括 10 个用例、Linux amd64 与 macOS arm64 转换得到的相同权重校验值、三个 Linux 推理程序、离线镜像恢复和 Kubernetes 检查。`other_platform` 是 M3 Max 原生 CPU，`tile_simulation` 为同宿主机的 AMX 软件仿真，`translation` 为 OrbStack 的 Linux amd64 AVX2。转译 600 秒和 3,600 秒的任务在前一镜像上启动，CLI 与当时的归档逐字节一致，镜像 ID 分开记录。这组结果来自加入成对查询之前的版本。
+- [每槽缓存和并行度](m3-public-hour.csv)是在 M3 Max 原生 CPU 上对同一小时 L_ZH_055 轮换三种配置的九次完整运行，使用 `bbd489c` 版、动态 CAM++ 和默认 ggml 解码。`total_steps` 是两个进程的解码步数之和，`mean_active` 按步数加权。详见[运行条件](../../../docs/amx.md)。
+- [成对查询验证](paired-gqa.json)记录 `c3a9992` 的 CPU 自检、镜像校验值、恢复测试及 m0 前十分钟的端到端比较。仿真仅记录质量和调用量。[单层注意力计时](paired-kernel.csv)来自 `moss-check-gqa --bench 1 9`（EPYC 7551）和 `--bench 4 9`（M3 Max）。`ratio` 为 ggml 耗时除以成对查询耗时。两个 `max_abs` 均相对 FP64 参考，`mean_abs_diff` 是两条路径相互比较。
 - [指令验证](amx-check.json)区分软件模拟与 Bochs 运行的 x86-64 Linux 指令。未在原生 Xeon 上运行。重现方式见[模拟器说明](../emulation/README.md)。
 - [源码快速开始](../README.md)使用公开上游和动态形状 CAM++。下文的其他记录来自早期实验，含原型与旧版固定形状声纹模型。不同后端上的时长不能相互代替。
 
