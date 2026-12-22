@@ -8,9 +8,9 @@
 namespace moss_cpu {
 inline int round_up(int n, int multiple) { return (n + multiple - 1) / multiple * multiple; }
 
-// K and V use the same [head dimension * KV heads, token + slot * capacity]
-// layout. One scatter per tensor handles all active slots, including refills
-// at unrelated positions. No materialization of concatenated KV prefixes.
+// Token-major for ggml, head-major for paired queries. With one cache row
+// per head, adjacent keys for a query are 256 bytes apart rather than 2048.
+// A single scatter still updates all heads and slots, even during refills.
 class Cache {
     mt::GgmlCtxPtr ctx;
     Buffer memory;
@@ -23,19 +23,22 @@ class Cache {
 
   public:
     const ggml_type type;
-    const int capacity;
-    Cache(const mt::Config &c, ggml_type type, int length, int slots, const Cache *previous = nullptr)
-        : ctx(mt::make_ctx(256 * 1024, true)), type(type), capacity(length) {
+    const int capacity, splits;  // splits is the number of independent time series per slot
+    Cache(const mt::Config &c, ggml_type type, int length, int slots, bool by_head,
+          const Cache *previous = nullptr)
+        : ctx(mt::make_ctx(256 * 1024, true)), type(type), capacity(length),
+          splits(by_head ? c.text_kv_heads : 1) {
         for (int i = 0; i < 2 * c.text_layers; i++)
-            data.push_back(ggml_new_tensor_2d(ctx.get(), type, c.text_head_dim * c.text_kv_heads,
-                                              int64_t(capacity) * slots));
+            data.push_back(ggml_new_tensor_2d(ctx.get(), type, c.text_head_dim * c.text_kv_heads / splits,
+                                              int64_t(capacity) * slots * splits));
         memory.reset(ggml_backend_alloc_ctx_tensors(ctx.get(), mt::backend()));
         require(bool(memory), "KV cache allocation failed");
         ggml_backend_buffer_clear(memory.get(), 0);
         if (previous) {
+            require(previous->splits == splits && previous->type == type, "cannot change live cache layout");
             require(previous->capacity < capacity, "cannot shrink live cache");
             for (size_t i = 0; i < data.size(); ++i)
-                for (int j = 0; j < slots; ++j)
+                for (int j = 0; j < slots * splits; ++j)
                     copy(data[i], j * capacity, previous->data[i], j * previous->capacity,
                          previous->capacity);
         }
@@ -44,7 +47,8 @@ class Cache {
     void move(int into, int from, int count) {
         if (into != from)
             for (auto *t : data)
-                copy(t, into * capacity, t, from * capacity, count);
+                for (int h = 0; h < splits; ++h)
+                    copy(t, (into * splits + h) * capacity, t, (from * splits + h) * capacity, count);
     }
 };
 
@@ -70,7 +74,7 @@ class Graph {
     Tensor *indices;
     Tensor *mask;
     Tensor *prediction = nullptr;
-    const int stride;
+    const int stride, splits;
     const int begin;
 
     // Match torch.argmax's first-index tie break. Independent lanes let the
@@ -109,13 +113,13 @@ class Graph {
     const int rows, span;
     Graph(Weights &w, Cache &cache, ggml_gallocr_t alloc, int rows, int span, bool prompt, int first = 0,
           bool output = true, gqa::Counter *pairs = nullptr)
-        : stride(cache.capacity), begin(first), rows(rows), span(span) {
+        : stride(cache.capacity), splits(cache.splits), begin(first), rows(rows), span(span) {
         const auto &c = w.cfg;
         const int d = c.text_head_dim, heads = c.text_heads, kv = c.text_kv_heads, hidden = c.text_hidden;
         const int batch = prompt ? 1 : rows, length = prompt ? rows : 1;
         input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden, rows);
         pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, rows);
-        indices = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, rows);
+        indices = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, rows * splits);
         mask = pairs ? nullptr : ggml_new_tensor_4d(ctx, GGML_TYPE_F16, span, length, 1, batch);
         for (auto *t : {input, pos, indices, mask})
             if (t)
@@ -138,11 +142,13 @@ class Graph {
                                      0.f, 1.f, 0.f, 0.f);
             };
             auto store = [&](Tensor *target, Tensor *values) {
-                auto *write = ggml_set_rows(ctx, target, ggml_reshape_2d(ctx, values, d * kv, rows), indices);
+                auto *vectors = ggml_reshape_2d(ctx, values, d * kv / splits, rows * splits);
+                auto *write = ggml_set_rows(ctx, target, vectors, indices);
                 ggml_build_forward_expand(gf, write);
-                return ggml_view_4d(ctx, target, d, span, kv, batch, target->nb[1],
-                                    ggml_row_size(cache.type, d), stride * target->nb[1],
-                                    size_t(first) * stride * target->nb[1]);
+                const size_t slot_bytes = stride * splits * target->nb[1];
+                const size_t head_bytes = splits > 1 ? stride * target->nb[1] : ggml_row_size(cache.type, d);
+                return ggml_view_4d(ctx, target, d, span, kv, batch, target->nb[1], head_bytes, slot_bytes,
+                                    size_t(first) * slot_bytes);
             };
             auto *k = store(cache.tensor(i * 2), rotate(slice(heads, kv), kv, "attn_k_norm.weight"));
             auto *v = store(cache.tensor(i * 2 + 1), slice(heads + kv, kv));
@@ -181,7 +187,9 @@ class Graph {
             int slot = prompt ? begin : i;
             int at = offsets[slot] + (prompt ? i : 0);
             positions[i] = at;
-            destinations[i] = int64_t(slot) * stride + at;
+            // A source row holds all heads for one token, in head order.
+            for (int h = 0; h < splits; ++h)
+                destinations[i * splits + h] = int64_t(slot * splits + h) * stride + at;
             if (!mask_data)
                 continue;
             auto *row = mask_data + size_t(i) * span;
@@ -216,7 +224,7 @@ class Decoder {
             int wanted = cache ? cache->capacity * 2 : 1024;
             int growth = std::max(round_up(span, 256), wanted);
             int capacity = std::min(round_up(limit, 256), growth);
-            cache = std::make_unique<Cache>(c, type, capacity, slots, cache.get());
+            cache = std::make_unique<Cache>(c, type, capacity, slots, paired, cache.get());
         }
         return span;
     }

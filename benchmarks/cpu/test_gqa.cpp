@@ -70,7 +70,7 @@ int main(int argc, char **argv) {
             int span = ((length + 63) / 64) * 64;
             int cap = span + 128;
             auto *ctx = ggml_init(
-                {size_t(8 * 1024 * 1024 + 2 * cap * slots * heads * dim * sizeof(Half)), nullptr, false});
+                {size_t(8 * 1024 * 1024 + 4 * cap * slots * heads * dim * sizeof(Half)), nullptr, false});
             auto *qq = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, dim, 2 * heads, 1, slots);
             auto *q = ggml_permute(ctx, qq, 0, 2, 1, 3);
             auto *mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, span, 1, 1, slots);
@@ -98,8 +98,22 @@ int main(int argc, char **argv) {
                                     dim * sizeof(Half), cap * heads * dim * sizeof(Half), 0);
             };
             T *k = kv(), *v = kv();
+            // Copy the independent token-major oracle into the decoder's head-major
+            // layout. Leave NaNs after the live prefix, including capacity padding.
+            auto head_major = [&](T *source) {
+                auto *data = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, dim, slots * heads * cap);
+                auto *to = static_cast<Half *>(data->data);
+                const auto *from = static_cast<const Half *>(source->data);
+                for (int b = 0; b < slots; ++b)
+                    for (int h = 0; h < heads; ++h)
+                        for (int t = 0; t < cap; ++t)
+                            std::memcpy(to + ((b * heads + h) * cap + t) * dim,
+                                        from + ((b * cap + t) * heads + h) * dim, dim * sizeof(Half));
+                return ggml_view_4d(ctx, data, dim, cap, heads, slots, dim * sizeof(Half),
+                                    cap * dim * sizeof(Half), cap * heads * dim * sizeof(Half), 0);
+            };
             Counter pairs{0};
-            auto *paired = attention(ctx, q, k, v, pos, &pairs);
+            auto *paired = attention(ctx, q, head_major(k), head_major(v), pos, &pairs);
             auto *flash = ggml_flash_attn_ext(ctx, q, k, v, mask, 1.f / std::sqrt(float(dim)), 0.f, 0.f);
             ggml_flash_attn_ext_set_prec(flash, GGML_PREC_F32);
             Trial a(ctx, paired, pool, threads), b(ctx, flash, pool, threads);

@@ -157,7 +157,18 @@ inline void pair(const float *q, const Half *k, const Half *v, size_t step, int 
     float inv[2];
     for (int h = 0; h < 2; ++h) {
         auto *s = scores + h * n;
-        float largest = *std::max_element(s, s + n);
+        float largest;
+#if defined(__AVX512F__)
+        int i = 0;
+        __m512 maxima = _mm512_set1_ps(s[0]);
+        for (; i + 16 <= n; i += 16)
+            maxima = _mm512_max_ps(maxima, _mm512_loadu_ps(s + i));
+        largest = _mm512_reduce_max_ps(maxima);
+        for (; i < n; ++i)
+            largest = std::max(largest, s[i]);
+#else
+        largest = *std::max_element(s, s + n);
+#endif
         inv[h] = 1.0f / float(ggml_vec_soft_max_f32(n, s, s, largest));
     }
     std::fill(out, out + 2 * dim, 0.0f);
