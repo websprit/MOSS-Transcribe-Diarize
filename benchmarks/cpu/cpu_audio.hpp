@@ -59,6 +59,9 @@ class Audio {
         auto ln = [&](Tensor *y, const std::string &prefix) {
             return mt::layer_norm(ctx, y, weights.get(prefix + ".w"), weights.get(prefix + ".b"), 1e-5f);
         };
+#if defined(__AVX512F__) && defined(MTD_AMX_AVAILABLE)
+        std::vector<BiasGelu::Packed> expansion(c.audio_layers);
+#endif
         for (int layer = 0; layer < c.audio_layers; ++layer) {
             const auto p = encoder_name(layer);
             auto project = [&](Tensor *y, const std::string &which) {
@@ -66,6 +69,11 @@ class Audio {
             };
             auto *packed = weights.audio(ctx, p + "attn_qkv.w", ln(x, p + "attn_ln"));
             auto part = [&](int i, const char *bias, ggml_type type) {
+                // AMX packs keys from strided FP32 rows. Read K directly
+                // from fused QKV instead of copying all 1,500 frames.
+                if (tiled && !bias)
+                    return ggml_view_4d(ctx, packed, d, t, h, count, packed->nb[1], d * sizeof(float),
+                                        t * packed->nb[1], size_t(i) * width * sizeof(float));
                 auto *y = ggml_view_2d(ctx, packed, width, t * count, packed->nb[1], size_t(i) * width * 4);
                 if (bias)
                     y = ggml_add(ctx, y, weights.get(p + bias));
@@ -97,6 +105,14 @@ class Audio {
             x = ggml_add(ctx, x, attended);
             auto *first = weights.audio(ctx, p + "ffn_1.w", ln(x, p + "ffn_ln"));
             auto *bias = weights.get(p + "ffn_1.b");
+#if defined(__AVX512F__) && defined(MTD_AMX_AVAILABLE)
+            if (auto *matrix = weights.audio_tile(p + "ffn_2.w"); gelu && matrix && matrix->inputs() <= 4096) {
+                expansion[layer] = {gelu.get(), matrix};
+                auto *down = expansion[layer].project(ctx, first, bias);
+                x = ggml_add(ctx, x, ggml_add(ctx, down, weights.get(p + "ffn_2.b")));
+                continue;
+            }
+#endif
             Tensor *mid;
 #ifdef __AVX512F__
             if (gelu)

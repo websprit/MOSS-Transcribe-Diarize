@@ -74,12 +74,16 @@ MOSS 在一次生成中写出时间、说话人编号和正文。`amx-cpu` 的�
 |---|---|---|
 | `--amx-encoder` | Whisper 每层 QKV、输出、FFN 两次投影，24 × 4 = 96 个矩阵 | [构造阶段](../benchmarks/cpu/cpu_weights.hpp) · [编码调用](../benchmarks/cpu/cpu_audio.hpp) |
 | `--amx-prefill` | Qwen3 每层 QKV、输出、gate/up、down，28 × 4 = 112 个矩阵。只接收至少 16 行的预填充块 | [分派条件](../benchmarks/cpu/cpu_weights.hpp) |
-| `--amx-attn` | Whisper 非因果注意力的 QKᵀ 和概率乘 V。BF16 输入，FP32 累加和 softmax，按 32 行处理并屏蔽补齐的键 | [注意力实现](../benchmarks/cpu/amx_attention.hpp#L40) |
-| `--amx` | ggml 自带的 AMX 权重布局，和上述三个自定义开关互斥 | [参数校验](../benchmarks/cpu/run.py) · [权重重排](../benchmarks/cpu/cpu_weights.hpp) |
+| `--amx-attn` | Whisper 非因果注意力的 QKᵀ 和概率乘 V。BF16 输入，FP32 累加和 softmax，按 32 行处理并屏蔽补齐的键 | [注意力实现](../benchmarks/cpu/amx_attention.hpp) |
+| `--amx-prefill-attn` | Qwen3 预填充的因果注意力。每对查询头共享一份 K/V 打包，只算有效前缀，按行屏蔽未来位置 | [注意力实现](../benchmarks/cpu/amx_attention.hpp) · [解码图](../benchmarks/cpu/cpu_decode.hpp) |
+| `--simd-gelu` | AVX-512 的偏置加 GELU。与 AMX 编码投影组合时，每个线程在临时行上计算激活，随后直接打包给 FFN 的第二次投影 | [激活与打包](../benchmarks/cpu/cpu_gelu.hpp) |
+| `--amx` | ggml 自带的 AMX 权重布局，和自定义 AMX 开关互斥 | [参数校验](../benchmarks/cpu/run.py) · [权重重排](../benchmarks/cpu/cpu_weights.hpp) |
 
-**逐 token 解码用哪些内核？** 预填充通常一次处理数百行，可复用打包后的权重。增量阶段每槽只有 1 行，每进程最多 [16 槽](../benchmarks/cpu/cpu_main.cpp)。即使有 16 个活跃槽，也不会计入 AMX 预填充。默认用 ggml 计算语言层、词表投影及 Flash Attention。加 `--vnni-decode` 后，[VNNI 内核](../benchmarks/cpu/cpu_vnni.hpp)按 16 个输出通道重排 Q4_0 系数，用 Q8_0 激活计算全部 113 个投影。每个 32 元素块只需一次零点校正，累加器保留 FP32。
+**逐 token 解码用哪些内核？** 预填充通常一次处理数百行，可复用打包后的权重。增量阶段每槽只有 1 行，每进程最多 [16 槽](../benchmarks/cpu/cpu_main.cpp)。即使有 16 个活跃槽，也不会计入 AMX 预填充。默认用 ggml 计算语言层、词表投影及 Flash Attention。加 `--vnni-decode` 后，[VNNI 内核](../benchmarks/cpu/cpu_vnni.hpp)按 16 个输出通道重排 Q4_0 系数，用 Q8_0 激活计算全部 113 个投影。每个 32 元素块只需一次零点校正，累加器保留 FP32。超过 8 槽时按约 128 KiB 的权重条带交替计算两个批次，减少重读整张词表的流量。
 
 加 `--paired-gqa` 时，[成对查询实现](../benchmarks/cpu/cpu_gqa.hpp)用每个 KV 头同时服务两个查询头。它只在逐 token 解码阶段启用，要求 F16 KV，按各槽的有效位置读取历史，不再为每个槽构建掩码。[`gqa_evidence`](../benchmarks/cpu/run.py) 要求每个非 EOS token 对应 28 层 × 8 个 KV 头，共 224 次查询对计算。判断收益时要同时看活跃槽数、KV 长度、输出 token 数和总时间。
+
+再加 `--vnni-gqa` 会改变解码精度。[紧凑缓存](../benchmarks/cpu/cpu_gqa_int8.hpp)为每个进程复用一个 F16 预填充槽。每层的有效前缀随后写入目标槽，每个头把 16 个相邻位置的键排成 VNNI 整数点积所需的字节顺序。每头每位置存 256 个有符号字节、2 个 FP32 尺度和 1 个整数校正项，共 268 字节。每个位置约 58.6 KiB，另计临时槽和填充。槽位压紧只交换持有缓存的对象。[`compact_evidence`](../benchmarks/cpu/run.py) 分别核对写入的前缀和生成的查询对。数值自检只验证量化后的运算，整场还需检查文本、说话人和裁剪前时间戳。
 
 [`Projection`](../benchmarks/cpu/amx_projection.hpp#L81) 在加载阶段把 GGUF 权重逐行解量化再打包。`int8` 按整行缩放，`int8g` 按 256 通道分组。`bf16` 无法恢复先前写入 Q4/Q8 时损失的信息。[`Session::multiply`](../benchmarks/cpu/amx_ops.hpp#L75) 使用 8 个 tile 计算 32 × 32 输出，INT8 或 BF16 每次分别沿归约维处理 64 或 32 个值。按[记录的打包字节数](../benchmarks/cpu/results/amx-quality.csv#L7)，双 INT8 每进程额外占约 710 MiB，双 BF16 占 1,416 MiB，另计原模型、融合副本、KV 和工作区。
 

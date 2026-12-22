@@ -100,22 +100,29 @@ class VnniProjection {
         int first = (n / 16) * ith / nth, last = (n / 16) * (ith + 1) / nth;
         const auto *x = static_cast<const Input *>(y->src[0]->data);
         float *out = static_cast<float *>(y->data);
-        for (int at = 0; at < y->ne[1]; at += 8) {
-            int count = std::min(8, int(y->ne[1]) - at);
-            switch (count) {
+        // With more than eight active slots the next group needs the same
+        // weights. Reuse a small strip in L2 instead of streaming an entire
+        // (potentially vocabulary-sized) matrix a second time.
+        const int strip = y->ne[1] > 8 ? std::max(1, int(128 * 1024 / (nb * sizeof(Block)))) : last - first;
+        for (int j = first; j < last; j += strip) {
+            const int stop = std::min(last, j + strip);
+            for (int at = 0; at < y->ne[1]; at += 8) {
+                int count = std::min(8, int(y->ne[1]) - at);
+                switch (count) {
 #define MTD_ROWS(r)                                                                                            \
     case r:                                                                                                    \
-        p->kernel<r>(x + at * nb, out + at * n, first, last);                                                  \
+        p->kernel<r>(x + at * nb, out + at * n, j, stop);                                                      \
         break
-                MTD_ROWS(1);
-                MTD_ROWS(2);
-                MTD_ROWS(3);
-                MTD_ROWS(4);
-                MTD_ROWS(5);
-                MTD_ROWS(6);
-                MTD_ROWS(7);
-                MTD_ROWS(8);
+                    MTD_ROWS(1);
+                    MTD_ROWS(2);
+                    MTD_ROWS(3);
+                    MTD_ROWS(4);
+                    MTD_ROWS(5);
+                    MTD_ROWS(6);
+                    MTD_ROWS(7);
+                    MTD_ROWS(8);
 #undef MTD_ROWS
+                }
             }
         }
     }

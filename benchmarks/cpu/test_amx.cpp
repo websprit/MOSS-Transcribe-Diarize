@@ -2,6 +2,7 @@
 // The expected result is computed independently from dense, unpermuted rows.
 #include "amx_projection.hpp"
 #include "amx_attention.hpp"
+#include "cpu_gelu.hpp"
 #include "ggml-cpu.h"
 #include <cstdio>
 #include <random>
@@ -80,7 +81,20 @@ static bool test_attention(bool full) {
         auto *q = source(), *k = source(), *v = source();
         auto *gf = ggml_new_graph(ctx);
         Attention a;
-        auto *dst = a.attention(ctx, q, k, v);
+        auto *key = k;
+        if (t == 33 || t == 1500) {
+            // Middle third of a fused QKV allocation. Poison the unused
+            // regions so a contiguous load across frames cannot pass.
+            auto *fused = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3 * heads * 64, t * batches);
+            auto *data = static_cast<float *>(fused->data);
+            std::fill_n(data, ggml_nelements(fused), NAN);
+            for (int i = 0; i < t * batches; ++i)
+                std::memcpy(data + (3 * i + 1) * heads * 64, static_cast<float *>(k->data) + i * heads * 64,
+                            heads * 64 * sizeof(float));
+            key = ggml_view_4d(ctx, fused, 64, t, heads, batches, fused->nb[1], 64 * sizeof(float),
+                               t * fused->nb[1], heads * 64 * sizeof(float));
+        }
+        auto *dst = a.attention(ctx, q, key, v);
         ggml_build_forward_expand(gf, dst);
         if (ggml_graph_compute_with_ctx(ctx, gf, t == 1500 ? 1 : 2) != GGML_STATUS_SUCCESS ||
             a.count() != uint64_t(heads * batches))
@@ -210,6 +224,31 @@ static bool test_causal(bool full) {
     std::printf("AMX_CAUSAL_OK engine=%s cases=%d values=%d max_abs=%.9g\n", engine, cases, checked, worst);
     return true;
 }
+#ifdef __AVX512F__
+static bool test_fused_pack(Projection &matrix) {
+    auto *ctx = ggml_init({8 * 1024 * 1024, nullptr, false});
+    constexpr int rows = 33;
+    const int width = matrix.inputs();
+    auto *src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, rows);
+    auto *bias = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, width);
+    for (int i = 0; i < width * rows; ++i)
+        static_cast<float *>(src->data)[i] = ((i * 47) % 4093 - 2046) / 512.f;
+    for (int i = 0; i < width; ++i)
+        static_cast<float *>(bias->data)[i] = ((i * 3) % 251 - 125) / 128.f;
+    moss_cpu::BiasGelu fn;
+    moss_cpu::BiasGelu::Packed fused{&fn, &matrix};
+    auto *plain = matrix.project(ctx, fn.activate(ctx, src, bias));
+    auto *packed = fused.project(ctx, src, bias);
+    auto *gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, plain);
+    ggml_build_forward_expand(gf, packed);
+    bool ok = ggml_graph_compute_with_ctx(ctx, gf, 3) == GGML_STATUS_SUCCESS && fn.count() == 2 * rows &&
+              ggml_are_same_shape(plain, packed) &&
+              std::memcmp(plain->data, packed->data, ggml_nbytes(plain)) == 0;
+    ggml_free(ctx);
+    return ok;
+}
+#endif
 int main(int argc, char **argv) {
     if (argc > 2 || (argc == 2 && std::strcmp(argv[1], "--full")))
         return 2;
@@ -247,6 +286,12 @@ int main(int argc, char **argv) {
         ggml_get_type_traits(tt)->to_float(w->data, dequant.data(), n * k);
         for (auto type : {Format::int8, Format::int8g, Format::bf16}) {
             Projection projection(w, type);
+#ifdef __AVX512F__
+            if ((k == 512 || k == 4096) && !test_fused_pack(projection)) {
+                std::fprintf(stderr, "AMX fused activation packing differs from separate execution\n");
+                return 9;
+            }
+#endif
             for (int m : ms) {
                 if (!full && m > 33)
                     break;

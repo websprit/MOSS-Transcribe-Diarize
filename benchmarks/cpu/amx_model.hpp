@@ -34,6 +34,7 @@ class Stage {
     ggml_tensor *run(ggml_context *ctx, ggml_tensor *weight, ggml_tensor *value) const {
         return projections.at(weight->name)->project(ctx, value);
     }
+    Projection *matrix(const std::string &key) const { return projections.at(key).get(); }
     ~Stage() {
         uint64_t calls = 0, rows = 0, used = 0;
         for (const auto &pair : projections) {

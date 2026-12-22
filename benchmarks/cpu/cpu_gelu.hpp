@@ -1,6 +1,7 @@
 #pragma once
 #include "ggml.h"
 #if defined(__AVX512F__)
+#include "amx_projection.hpp"
 #include <atomic>
 #include <cmath>
 #include <immintrin.h>
@@ -66,6 +67,39 @@ class BiasGelu {
         }
     }
     uint64_t count() const { return rows.load(); }
+#ifdef MTD_AMX_AVAILABLE
+    // Materialize one activated row per worker directly before packing.
+    // The graph owns the packed buffer, the caller keeps this binding alive.
+    struct Packed {
+        BiasGelu *gelu;
+        mtd_cpu::tiles::Projection *matrix;
+        static void pack(ggml_tensor *dst, int ith, int nth, void *ptr) {
+            auto &op = *static_cast<Packed *>(ptr);
+            auto *src = static_cast<const float *>(dst->src[0]->data);
+            auto *bias = static_cast<const float *>(dst->src[1]->data);
+            const int n = op.matrix->inputs(), m = int(dst->src[0]->ne[1]);
+            if (ith == 0)
+                op.gelu->rows.fetch_add(m, std::memory_order_relaxed);
+            alignas(64) float scratch[4096];
+            op.matrix->pack_rows(
+                [&](int r) {
+                    op.gelu->apply(src + size_t(r) * n, bias, scratch, n);
+                    return scratch;
+                },
+                static_cast<float *>(dst->data), m, ith, nth);
+        }
+        ggml_tensor *project(ggml_context *ctx, ggml_tensor *x, ggml_tensor *bias) {
+            GGML_ASSERT(x->type == GGML_TYPE_F32 && ggml_is_matrix(x) && ggml_is_contiguous(x));
+            GGML_ASSERT(bias->type == GGML_TYPE_F32 && ggml_is_vector(bias) && ggml_is_contiguous(bias));
+            GGML_ASSERT(x->ne[0] == matrix->inputs() && x->ne[0] == bias->ne[0] && x->ne[0] <= 4096);
+            int m = int(x->ne[1]);
+            ggml_tensor *args[] = {x, bias};
+            auto *packed = ggml_custom_4d(ctx, GGML_TYPE_F32, matrix->stride(), (m + 31) / 32, 1, 1, args, 2,
+                                          pack, GGML_N_TASKS_MAX, this);
+            return matrix->project_packed(ctx, packed, m);
+        }
+    };
+#endif
     ggml_tensor *activate(ggml_context *ctx, ggml_tensor *x, ggml_tensor *bias) {
         GGML_ASSERT(x->type == GGML_TYPE_F32 && ggml_is_matrix(x) && ggml_is_contiguous(x));
         GGML_ASSERT(bias->type == GGML_TYPE_F32 && ggml_is_vector(bias) && ggml_is_contiguous(bias));

@@ -355,7 +355,9 @@ static int check_vnni(ggml_backend_t cpu) {
         if (projection.bytes() != ggml_nbytes(w))
             return 4;
         for (int rows = 1; rows <= 16; rows++) {
-            ggml_backend_cpu_set_n_threads(cpu, rows == 1 ? 1 : (rows % 2 ? 4 : 8));
+            // At full batch, a single worker crosses the cache strip
+            // boundary for 3072 inputs, exercising the final short strip.
+            ggml_backend_cpu_set_n_threads(cpu, rows == 1 || rows == 16 ? 1 : (rows % 2 ? 4 : 8));
             auto *ctx = ggml_init({4 * 1024 * 1024, nullptr, false});
             auto *x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, rows);
             auto *input = static_cast<float *>(x->data);

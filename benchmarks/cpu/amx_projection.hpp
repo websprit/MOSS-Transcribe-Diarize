@@ -102,6 +102,9 @@ class Projection {
     uint64_t matrices() const { return calls.load(); }
     uint64_t rows() const { return row_count.load(); }
     void pack(const float *x, float *buf, int m, int ith, int nth) const {
+        pack_rows([&](int r) { return x + size_t(r) * k; }, buf, m, ith, nth);
+    }
+    template <class Source> void pack_rows(Source source, float *buf, int m, int ith, int nth) const {
         // Partition whole rows. The ggml graph barrier makes each converted
         // activation available to all channel partitions exactly once.
         const int padded = (m + 31) / 32 * 32;
@@ -117,7 +120,7 @@ class Projection {
                     scale[g * 32] = 0.f;
                 continue;
             }
-            auto *src = x + size_t(r) * k;
+            auto *src = source(r);
             if (type == Format::bf16) {
                 for (int p = 0; p < panels; ++p)
                     convert_bf16(src + p * 32, samples + p * 2048, 32);
@@ -170,8 +173,7 @@ class Projection {
                         const auto *as = block + panels * 512;
                         const int span = panels / groups;
                         for (int g = 0; g < groups; ++g) {
-                            session.multiply<false>(a + g * span * 2048, b + g * span * 2048, span, accum,
-                                                    128);
+                            session.multiply<false>(a + g * span * 2048, b + g * span * 2048, span, accum, 128);
                             for (int r = 0; r < count; ++r)
                                 scale_add(accum + r * 32, out + r * n, as[g * 32 + r],
                                           scales.data() + g * n + j * 32, g == 0);
@@ -188,8 +190,13 @@ class Projection {
             x = ggml_cont(ctx, x);
         auto *tmp = ggml_custom_4d(ctx, GGML_TYPE_F32, stride(), (x->ne[1] + 31) / 32, 1, 1, &x, 1, pack_op,
                                    GGML_N_TASKS_MAX, this);
-        return ggml_custom_4d(ctx, GGML_TYPE_F32, n, x->ne[1], 1, 1, &tmp, 1, project_op, GGML_N_TASKS_MAX,
-                              this);
+        return project_packed(ctx, tmp, int(x->ne[1]));
+    }
+    int inputs() const { return k; }
+    ggml_tensor *project_packed(ggml_context *ctx, ggml_tensor *tmp, int m) {
+        GGML_ASSERT(ggml_is_contiguous(tmp) && tmp->type == GGML_TYPE_F32 && tmp->ne[0] == int64_t(stride()) &&
+                    size_t(ggml_nelements(tmp)) == scratch(m));
+        return ggml_custom_4d(ctx, GGML_TYPE_F32, n, m, 1, 1, &tmp, 1, project_op, GGML_N_TASKS_MAX, this);
     }
 };
 } // namespace mtd_cpu::tiles

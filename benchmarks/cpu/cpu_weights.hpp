@@ -60,8 +60,7 @@ class Weights {
             Tensor *w = get(src);
             require(ggml_is_matrix(w) && ggml_is_contiguous(w), "expected matrix " + src);
             parts.push_back(w);
-            require(w->type == parts.front()->type && w->ne[0] == parts.front()->ne[0],
-                    "incompatible " + src);
+            require(w->type == parts.front()->type && w->ne[0] == parts.front()->ne[0], "incompatible " + src);
             rows += int(w->ne[1]);
         }
         auto *dst = ggml_new_tensor_2d(joined.get(), parts.front()->type, parts.front()->ne[0], rows);
@@ -143,6 +142,11 @@ class Weights {
         return it->second;
     }
     Tensor *mat(const std::string &name) const { return linear.at(name); }
+#ifdef MTD_AMX_AVAILABLE
+    mtd_cpu::tiles::Projection *audio_tile(const std::string &key) const {
+        return encoder ? encoder->matrix(key) : nullptr;
+    }
+#endif
 
     explicit Weights(mt::ModelLoader &m) : model(m), cfg(m.config()) {
         require(ggml_backend_is_cpu(mt::backend()), "requires CPU backend");
@@ -200,8 +204,7 @@ class Weights {
         if (integer)
             std::fprintf(stderr, "INT8_ENCODER matrices=%d mode=W7A8\n", cfg.audio_layers * 4);
         for (int i = 0; i < cfg.text_layers; ++i) {
-            for (auto suffix :
-                 {"attn_qkv.weight", "attn_o.weight", "ffn_gate_up.weight", "ffn_down.weight"}) {
+            for (auto suffix : {"attn_qkv.weight", "attn_o.weight", "ffn_gate_up.weight", "ffn_down.weight"}) {
                 auto name = text_name(i) + suffix;
                 linear[name] = get(name);
             }
@@ -279,8 +282,8 @@ class Weights {
             rows += item.second->inputs();
             bytes += item.second->bytes();
         }
-        std::fprintf(stderr, "VNNI_DECODE matrices=%zu calls=%llu rows=%llu bytes=%zu\n",
-                      decode.size(), (unsigned long long)calls, (unsigned long long)rows, bytes);
+        std::fprintf(stderr, "VNNI_DECODE matrices=%zu calls=%llu rows=%llu bytes=%zu\n", decode.size(),
+                     (unsigned long long)calls, (unsigned long long)rows, bytes);
 #endif
     }
 };
