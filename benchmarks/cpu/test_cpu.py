@@ -1979,6 +1979,39 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
             self.assertEqual(a["reply"], b["main"])
             self.assertEqual(a["main"], b["reply"])
 
+    def test_long_resident_cannot_erase_a_returning_brief_reply(self):
+        guest, host, other = np.eye(3)
+        for seconds in (4.9, 5.0, 30.0):
+            first = {"a": (guest, 1.5), "b": (host, seconds)}
+            second = {"a": (host, seconds), "b": (guest, 3.5)}
+            for extra in (False, True):
+                if extra:
+                    first["c"] = (other, 12.0)
+                    second["d"] = (other, 9.0)
+                for rows in ([first, {}, second], [second, {}, first]):
+                    left, gap, right = cluster(rows, recurrent=True)
+                    self.assertFalse(gap)
+                    self.assertEqual(len(set(left.values())), len(left))
+                    self.assertEqual(left["a"], right["b"])
+                    self.assertEqual(left["b"], right["a"])
+                    if extra:
+                        self.assertEqual(set(left.values()), set(right.values()))
+
+    def test_weak_or_incomplete_pairs_stay_with_the_resident(self):
+        guest, host, other = np.eye(3)
+        first = {"a": (guest, 1.5), "b": (host, 10)}
+        second = {"a": (host, 10), "b": (guest, 3.5)}
+        for row in (
+            {"a": (host, 10)},
+            {**second, "b": (guest, 3.49)},
+            {**second, "b": (other, 4)},
+            {**second, "b": (guest * 0.7 + other * np.sqrt(0.51), 4)},
+            {**second, "b": (guest * 0.9 + host * np.sqrt(0.19), 4)},
+            {**second, "c": (guest, 1.5)},
+        ):
+            rows = [first, row]
+            self.assertEqual(cluster(rows, recurrent=True), cluster(rows))
+
     def test_sparse_pairs_keep_valid_numbering_and_use_configured_thresholds(self):
         a, b, c = np.eye(3)
         # Two clear voices already have independent IDs. Keep the order

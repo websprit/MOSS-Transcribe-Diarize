@@ -1011,8 +1011,8 @@ def overlapping_anchors(segments, local, anchors):
     }
 
 
-def sparse_pairs(items, links, similarity, min_seconds):
-    """Confirm brief first-window replies merged by the greedy matcher.
+def confirm_sparse_pairs(items, links, similarity, min_seconds):
+    """Recover a repeated reply lost by either initial grouping method.
 
     Only two equally populated windows can supply this evidence. Every
     local voice needs a unique strong match in the other window and no
@@ -1020,27 +1020,29 @@ def sparse_pairs(items, links, similarity, min_seconds):
     """
     count = len(items)
     if count % 2 or not 4 <= count <= MAX_SHORT_CANDIDATES:
-        return None
+        return
     n = count // 2
     first, second = items[:n], items[n:]
     if not first[0][0] == first[-1][0] < second[0][0] == second[-1][0]:
-        return None
-    if len(set(links[first[0][0]].values())) == n:
-        return None
+        return
+    if all(len(set(links[w].values())) == n for w in (first[0][0], second[0][0])):
+        return
 
     vectors = np.stack([v for _, _, v, _ in items])
     scores = vectors @ vectors.T
     np.fill_diagonal(scores, 0)
     matches = scores >= LONG_MATCH
     if not np.all(matches.sum(axis=1) == 1):
-        return None
+        return
     partners = matches[n:].argmax(axis=1).tolist()
     for j, i in enumerate(partners):
         if i >= n or scores[n + j, i] < (1 + similarity) / 2:
-            return None
+            return
         if first[i][3] + second[j][3] < min_seconds:
-            return None
-    return list(range(n)) + partners
+            return
+    # Commit only after every pair has passed. Keep valid IDs unchanged.
+    for (window, local, _, _), track in zip(items, list(range(n)) + partners):
+        links[window][local] = f"S{track + 1:02d}"
 
 
 def cluster(
@@ -1064,10 +1066,8 @@ def cluster(
     if len(anchors) < 2:
         tracker = Tracker()
         links = [tracker.match(chunk) for chunk in features]
-        pairs = sparse_pairs(items, links, similarity, min_seconds) if recurrent else None
-        if pairs is not None:
-            for (window, local, _, _), track in zip(items, pairs):
-                links[window][local] = f"S{track + 1:02d}"
+        if recurrent:
+            confirm_sparse_pairs(items, links, similarity, min_seconds)
         return links
     x = np.stack([item[2] for item in items])
     samples = x[anchors]
@@ -1122,4 +1122,6 @@ def cluster(
     result = [{} for _ in features]
     for (idx, local, _, _), gid in zip(items, assigned):
         result[idx][local] = ids.setdefault(int(gid), f"S{len(ids) + 1:02d}")
+    if recurrent:
+        confirm_sparse_pairs(items, result, similarity, min_seconds)
     return result
