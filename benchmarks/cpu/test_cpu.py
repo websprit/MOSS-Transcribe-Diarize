@@ -1638,6 +1638,50 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
         link = cluster(features, recurrent=True)
         self.assertEqual(len({sid for row in link for sid in row.values()}), 1)
 
+    def test_recheck_duplicate_anchors_against_other_windows(self):
+        # Two speakers co-occur twice. A borderline clip in the third
+        # window pulls A's own centroid closer to it, hiding B.
+        a, b = np.eye(2)
+        mixed = np.array([0.74, np.sqrt(1 - 0.74**2)])
+        pair = {"one": (a, 7), "two": (b, 7)}
+        other = {"one": (b, 7), "two": (a, 7)}
+        for rows in [[pair, other, {}], [{}, other, pair]]:
+            for order in [("x", "y"), ("y", "x")]:
+                current = {order[0]: (a, 6), order[1]: (mixed, 6)}
+                linked = cluster(rows + [current], recurrent=True)
+                self.assertEqual(linked[-1][order[0]], linked[1]["two"])
+                self.assertEqual(linked[-1][order[1]], linked[1]["one"])
+                self.assertNotEqual(linked[-1]["x"], linked[-1]["y"])
+
+    def test_duplicate_review_requires_independent_and_unambiguous_evidence(self):
+        a, b = np.eye(2)
+        mixed = np.array([0.74, np.sqrt(1 - 0.74**2)])
+        pair = {"a": (a, 7), "b": (b, 7)}
+        once = [pair, {"a": (a, 7)}, {"b": (b, 7)}]
+        for history, x, y, seconds in [
+            (once, a, mixed, 6),             # only one shared window
+            ([pair, pair], mixed, mixed, 6),  # tied local clips
+            ([pair, pair], a, a, 6),         # spurious local split
+            ([pair, pair], a, np.array([0.8, 0.6]), 6),  # clear acoustic lead
+            ([pair, pair], a, mixed, 1),      # short fragment
+        ]:
+            links = cluster(history + [{"x": (x, 6), "y": (y, seconds)}], recurrent=True)
+            self.assertEqual(links[-1]["x"], links[-1]["y"])
+
+    def test_two_groups_cannot_both_claim_the_same_missing_voice(self):
+        a, b, c = np.eye(3)
+        shared = {k: (v, 7) for k, v in zip("abc", (a, b, c))}
+        mix = np.sqrt(1 - 0.74**2)
+        split = {
+            "a": (a, 7), "x": (0.74 * a + mix * c, 6),
+            "b": (b, 7), "y": (0.74 * b + mix * c, 6),
+        }
+        for current in [split, dict(reversed(list(split.items())))]:
+            links = cluster([shared, shared, current], recurrent=True)
+            self.assertEqual(links[-1]["x"], links[0]["a"])
+            self.assertEqual(links[-1]["y"], links[0]["b"])
+            self.assertNotIn(links[0]["c"], links[-1].values())
+
     def test_rebuild_ambiguous_tree_without_stranding_early_turns(self):
         # In the last two windows A and B are unusually similar. Merely
         # vetoing the final merge strands both first-window observations.

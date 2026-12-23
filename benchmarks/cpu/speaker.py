@@ -18,6 +18,10 @@ SR = 16_000
 WIN = 299 * 160 + 400
 LONG_MATCH = 0.36
 SHORT_MATCH = 0.15
+# Maximum cosine loss to reconsider a duplicate, and the minimum lead
+# over the next correction. Never force a one-to-one match within a window.
+MAX_REASSIGN_LOSS = 0.10
+MIN_REASSIGN_LEAD = 0.01
 
 
 def unit(vector):
@@ -389,6 +393,63 @@ def refine_recurring(samples, durations, windows, labels, centers):
         )
 
 
+def resolve_duplicate_anchors(samples, durations, windows, labels, centers, mapping):
+    """Check uncertain duplicate IDs against evidence outside their window.
+
+    A local split is often real noise. Only consider an absent voice if
+    both tracks were heard separately in at least two *other* windows.
+    Frozen centers and support sets keep one repair from enabling another.
+    """
+    assigned = mapping[labels]
+    groups = defaultdict(lambda: defaultdict(list))
+    seen = [set() for _ in centers]
+    totals = np.zeros_like(centers)
+    weighted = samples * np.minimum(10.0, durations[:, None])
+    for i, (window, track) in enumerate(zip(windows, assigned)):
+        groups[window][track].append(i)
+        if labels[i] == track:  # a folded-in singleton cannot vote
+            seen[track].add(window)
+            totals[track] += weighted[i]
+
+    for present in groups.values():
+        requests = defaultdict(list)
+        for track, members in present.items():
+            if len(members) < 2:
+                continue
+            own = [i for i in members if labels[i] == track]
+            outside = totals[track] - weighted[own].sum(axis=0)
+            norm = np.linalg.norm(outside)
+            if norm <= 1e-9:
+                continue
+            local = samples[members]
+            current = local @ (outside / norm)
+            costs = []
+            for other, support in enumerate(seen):
+                if other in present or len(seen[track] & support) < 2:
+                    continue
+                scores = local @ centers[other]
+                costs.extend(
+                    (current[j] - score, members[j], other)
+                    for j, score in enumerate(scores)
+                    if score >= LONG_MATCH
+                )
+            if not costs:
+                continue
+            costs.sort()
+            loss, index, other = costs[0]
+            if loss > MAX_REASSIGN_LOSS or (
+                len(costs) > 1 and costs[1][0] - loss < MIN_REASSIGN_LEAD
+            ):
+                continue
+            requests[other].append(index)
+        # Move at most one anchor per duplicated track. If two tracks
+        # claim the same missing voice, keep both original assignments.
+        for other, requests_for_voice in requests.items():
+            if len(requests_for_voice) == 1:
+                assigned[requests_for_voice[0]] = other
+    return assigned
+
+
 def overlapping_anchors(segments, local, anchors):
     """Tracks already speaking for most of an isolated short response."""
     own = [s for s in segments if s["speaker"] == local]
@@ -430,7 +491,9 @@ def cluster(features, similarity=0.55, min_seconds=5.0, *, recurrent=False, chun
         mapping = recurrent_assignment(windows, labels, centers)
         durations = np.array([items[i][3] for i in anchors])
         refine_recurring(samples, durations, windows, labels, centers)
-        labels = mapping[labels]
+        labels = resolve_duplicate_anchors(
+            samples, durations, windows, labels, centers, mapping
+        )
     # A singleton already matched to a recurring speaker must not compete
     # as a separate prototype for short turns.
     targets = np.unique(labels)
