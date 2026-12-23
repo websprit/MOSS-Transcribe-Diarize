@@ -716,7 +716,9 @@ def merge(chunks, links, anomalies=None):
                 speaker = f"C{idx:04d}-{local}"
             else:
                 counters["unmatched_segments"] += int(local not in mapping)
-                speaker = mapping.get(local, "S01")
+                # Keep incomplete mappings local. Assigning a missing ID to
+                # the first participant silently merges unrelated speakers.
+                speaker = mapping.get(local, f"C{idx:04d}-{local}")
             segments.append(
                 {
                     "chunk": idx,

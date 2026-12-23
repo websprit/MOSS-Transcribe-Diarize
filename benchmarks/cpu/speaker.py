@@ -151,7 +151,10 @@ class CamPlus:
         features = {}
         for label in sorted(spans):
             speech = clean_audio(pcm, spans, label)
-            if len(speech) < SR // 3:
+            # Even a single quarter-second response can be the only turn
+            # of this local speaker. Repeat the PCM only for the encoder.
+            # The actual duration below keeps the reply out of the anchors.
+            if not len(speech):
                 continue
             vectors = [self.encode(w) for w in windows(speech)]
             features[label] = (unit(np.sum(vectors, axis=0)), len(speech) / SR)

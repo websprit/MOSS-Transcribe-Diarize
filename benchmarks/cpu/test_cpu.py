@@ -1733,6 +1733,32 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
             self.assertEqual(len({s for row in linked for s in row.values()}), n + 1)
             self.assertEqual(linked[1], {})
 
+    def test_quarter_second_reply_keeps_its_voice_across_windows(self):
+        class Fake(CamPlus):
+            def __init__(self):
+                pass
+
+            def encode(self, pcm):
+                return np.eye(2)[pcm[0]]
+
+        cam = Fake()
+        long = cam.extract(
+            np.repeat(np.array([0, 1], dtype="<i2"), 6 * SR),
+            [{"speaker": "a", "start": 0, "end": 6},
+             {"speaker": "b", "start": 6, "end": 12}],
+        )
+        reply = {"speaker": "a", "start": 0, "end": 0.25, "text": "好"}
+        short = cam.extract(np.ones(SR // 4, dtype="<i2"), [reply])
+        self.assertIn("a", short)
+        self.assertEqual(short["a"][1], 0.25)
+        linked = cluster([long, long, short], recurrent=True)
+        self.assertEqual(linked[2]["a"], linked[0]["b"])
+        self.assertNotEqual(linked[2]["a"], linked[0]["a"])
+        # An incomplete external mapping must never silently credit S01.
+        turns, flags = merge([dict(offset=0, duration=1, segments=[reply])], [{}])
+        self.assertEqual(flags["unmatched_segments"], 1)
+        self.assertEqual(turns[0]["speaker"], "C0000-a")
+
     def test_parallel_speaker_windows_keep_order(self):
         class Fake(CamPlus):
             def __init__(self):
