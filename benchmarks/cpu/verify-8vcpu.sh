@@ -94,7 +94,29 @@ if [[ $reference == yes && -f "${input%.*}.TextGrid" ]]; then
   mounts+=(-v "${input%.*}.TextGrid:/reference.TextGrid:ro")
   extra+=(--textgrid /reference.TextGrid)
 fi
-# Expose only the WAV, optional reference and this empty directory to the container.
+# Only bind the requested vocabulary file. Keep its contents out of Docker arguments.
+options=()
+terms=
+while (( $# )); do
+  case "$1" in
+    --hotwords-file|--hotwords-file=*)
+      if [[ -n "$terms" ]]; then echo "Specify one hotword file" >&2; exit 2; fi
+      if [[ "$1" == --hotwords-file ]]; then
+        if (( $# < 2 )); then echo "Missing hotword file" >&2; exit 2; fi
+        shift
+        terms=$1
+      else
+        terms=${1#*=}
+      fi
+      if [[ ! -f "$terms" || ! -r "$terms" ]]; then echo "Cannot read hotword file" >&2; exit 2; fi
+      terms=$(cd "$(dirname "$terms")" && pwd)/$(basename "$terms")
+      mounts+=(-v "$terms:/hotwords.txt:ro")
+      options+=(--hotwords-file /hotwords.txt) ;;
+    *) options+=("$1") ;;
+  esac
+  shift
+done
+if (( ${#options[@]} )); then set -- "${options[@]}"; fi
 mkdir "$output"
 if [[ $compare == yes ]]; then
   extra+=("$@")

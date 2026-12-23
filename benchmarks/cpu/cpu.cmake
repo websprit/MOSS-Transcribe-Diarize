@@ -1,6 +1,8 @@
 add_executable(moss-kernel-bench cpu_kernel.cpp)
 target_include_directories(moss-kernel-bench PRIVATE src)
 target_link_libraries(moss-kernel-bench PRIVATE ggml)
+add_executable(moss-check-hotwords EXCLUDE_FROM_ALL test_hotwords.cpp src/transcript_parser.cpp)
+target_include_directories(moss-check-hotwords PRIVATE src)
 add_executable(moss-check-int8 EXCLUDE_FROM_ALL test_int8.cpp)
 target_include_directories(moss-check-int8 PRIVATE src)
 target_link_libraries(moss-check-int8 PRIVATE ggml)

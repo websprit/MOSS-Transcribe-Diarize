@@ -15,6 +15,7 @@ from run import (
     add_chunk_arg,
     add_decode_args,
     add_draft_args,
+    add_hotwords_arg,
     check_draft_args,
     draft_flags,
     positive,
@@ -183,6 +184,8 @@ def run(args, binary, model, backend):
         "--link",
         args.link,
     ]
+    if args.hotwords_file:
+        command.extend(["--hotwords-file", str(args.hotwords_file)])
     if reference is not None and reference.is_file():
         command.extend(["--textgrid", str(reference)])
     if sys.platform.startswith("linux") and not args.no_pin:
@@ -288,6 +291,7 @@ def main(bundle=None):
     )
     parser.add_argument("--link", choices=("offline", "recurrent"))
     add_chunk_arg(parser)
+    add_hotwords_arg(parser)
     parser.add_argument("--group-chunks", type=positive)
     parser.add_argument("--prefill", type=positive)
     parser.add_argument(

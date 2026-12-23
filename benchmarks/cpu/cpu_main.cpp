@@ -1,11 +1,13 @@
 // Standalone CPU benchmark CLI for MOSS-Transcribe-Diarize.
 #include "cpu_audio.hpp"
 #include "cpu_decode.hpp"
+#include "cpu_hotwords.hpp"
 #include "audio_io.hpp"
 #include "transcript_parser.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <iostream>
 #include <random>
 #include <thread>
 
@@ -37,10 +39,11 @@ class Pool {
 struct Args {
     int seconds = 120, slots = 4, max_new = 0;
     ggml_type kv = GGML_TYPE_F16;
+    bool hotwords = false;
     Args(int argc, char **argv) {
         require(argc >= 4 && std::string(argv[1]) == "transcribe",
                 "usage: moss-transcribe transcribe MODEL.gguf AUDIO.wav [--chunk-sec SEC] "
-                "[--parallel-slots N] [--kv-f16|--kv-q8] [--max-new N] [--format chunks-json]\n"
+                "[--parallel-slots N] [--kv-f16|--kv-q8] [--max-new N] [--hotwords-stdin] [--format chunks-json]\n"
                 "default: 120-second windows, 2880 generated tokens per window");
         bool explicit_limit = false;
         for (int i = 4; i < argc; ++i) {
@@ -53,6 +56,8 @@ struct Args {
                 seconds = std::stoi(value());
             else if (arg == "--parallel-slots")
                 slots = std::stoi(value());
+            else if (arg == "--hotwords-stdin")
+                hotwords = true;
             else if (arg == "--kv-f16")
                 kv = GGML_TYPE_F16;
             else if (arg == "--kv-q8")
@@ -94,20 +99,35 @@ struct Chunk {
     std::vector<int32_t> ids;
     double enc = 0, prefill = 0;
     size_t prompt_tokens = 0;
-    void emit(const mt::Tokenizer &tokenizer) const {
+    HotwordWindow hints{};
+    void emit(const mt::Tokenizer &tokenizer, bool hinted) const {
+        const auto text = hints.silent() ? std::string{} : tokenizer.decode(ids);
+        auto segments = mt::parse_transcript(text);
+        require(!hinted || !segments.empty() || text.find_first_not_of(" \t\r\n") == std::string::npos,
+                "unparseable hotword transcription");
+        // Preserve raw boundaries for the runner's clipping and anomaly audit.
         std::printf("{\"offset\":%.8f,\"duration\":%.8f,\"segments\":[", start / 16000., samples / 16000.);
         bool first = true;
-        for (const auto &seg : mt::parse_transcript(tokenizer.decode(ids))) {
+        size_t suppressed = 0;
+        for (const auto &seg : segments) {
+            if (hints.in_padding(seg.start, samples / 16000.)) {
+                ++suppressed;
+                continue;
+            }
             std::printf("%s{\"start\":%.6f,\"end\":%.6f,\"speaker\":%s,\"text\":%s}", first ? "" : ",",
                         seg.start, seg.end, quote(seg.speaker).c_str(), quote(seg.text).c_str());
             first = false;
         }
+        std::printf("]");
+        if (suppressed)
+            std::printf(",\"silent_tail_segments\":%zu", suppressed);
         if (option("MTD_TRACE_TOKENS")) {
-            std::printf("],\"token_ids\":[");
+            std::printf(",\"token_ids\":[");
             for (size_t i = 0; i < ids.size(); ++i)
                 std::printf("%s%d", i ? "," : "", ids[i]);
+            std::printf("]");
         }
-        std::printf("]}");
+        std::printf("}");
     }
 };
 
@@ -142,6 +162,7 @@ int check_mel(const char *path) {
 
 int transcribe(int argc, char **argv) {
     Args a(argc, argv);
+    const auto terms = a.hotwords ? read_hotwords(std::cin) : std::string{};
     mt::ModelLoader model;
     require(model.load(argv[2]), "cannot load model");
     model.promote_small_f16_to_f32();
@@ -158,6 +179,20 @@ int transcribe(int argc, char **argv) {
     int lanes = std::min<int>(a.slots, chunks.size());
     int prompt_limit = option("MTD_CPU_PROMPT_LIMIT", 128 + 14 * a.seconds);
     require(prompt_limit > 0 && prompt_limit <= 8192, "invalid prompt limit");
+    std::string instruction = w.cfg.default_prompt;
+    int32_t bracket = -1;
+    if (a.hotwords) {
+        instruction += "热词提示：" + terms;
+        bracket = tokenizer.token_to_id("[");
+        require(bracket >= 0 && bracket != w.cfg.eos_token_id, "missing timestamp delimiter");
+        // Check the longest actual window before allocating the decoder or
+        // encoding audio. The final partial acoustic token counts as one.
+        const int stride = 2 * w.cfg.feat_hop * w.cfg.audio_merge_size;
+        require(stride == 1280, "unexpected audio token stride");
+        const int longest = (chunks.front().samples + stride - 1) / stride;
+        require(mt::build_input_ids(tokenizer, w.cfg, instruction, longest).size() <= size_t(prompt_limit),
+                "hotwords exceed prompt budget");
+    }
     Audio audio(w, tokenizer);
     Decoder decoder(w, lanes, prompt_limit, a.max_new, a.kv);
     std::vector<size_t> live(lanes);
@@ -167,7 +202,10 @@ int transcribe(int argc, char **argv) {
         auto &chunk = chunks[submitted];
         live[slot] = submitted++;
         auto start = Clock::now();
-        auto prompt = audio.prompt(wave.samples.data() + chunk.start, chunk.samples);
+        const auto *pcm = wave.samples.data() + chunk.start;
+        if (a.hotwords)
+            chunk.hints.inspect(pcm, chunk.samples);
+        auto prompt = audio.prompt(pcm, chunk.samples, instruction);
         chunk.enc = elapsed(start);
         chunk.prompt_tokens = prompt.size() / w.cfg.text_hidden;
         require(prompt.size() <= size_t(prompt_limit) * w.cfg.text_hidden, "prompt exceeds KV bound");
@@ -183,8 +221,10 @@ int transcribe(int argc, char **argv) {
     while (!live.empty()) {
         for (size_t j = 0; j < live.size();) {
             auto &chunk = chunks[live[j]];
-            int token = next[j];
+            auto &token = next[j];
             require(token >= 0 && token < w.cfg.text_vocab, "invalid prediction");
+            // Feed the guided token back into both greedy and verified decode.
+            token = chunk.hints.guide(tokenizer, chunk.ids, token, w.cfg.eos_token_id, bracket);
             bool eos = token == w.cfg.eos_token_id;
             if (!eos)
                 chunk.ids.push_back(token);
@@ -242,7 +282,7 @@ int transcribe(int argc, char **argv) {
     for (size_t i = 0; i < chunks.size(); ++i) {
         if (i)
             std::printf(",");
-        chunks[i].emit(tokenizer);
+        chunks[i].emit(tokenizer, a.hotwords);
     }
     std::printf("]\n");
     return 0;

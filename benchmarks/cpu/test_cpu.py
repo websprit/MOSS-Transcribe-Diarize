@@ -271,6 +271,19 @@ esac
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertNotIn("TextGrid", result.stdout)
             self.assertIn("--link recurrent", result.stdout)
+            (folder / "word list.txt").write_text("语音识别", encoding="utf-8")
+            paths = (["--hotwords-file", "word list.txt"], ["--hotwords-file=word list.txt"])
+            for index, argv in enumerate(paths):
+                result = check(config, "test.wav", f"hinted-{index}", *argv)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("word list.txt:/hotwords.txt:ro", result.stdout)
+                self.assertIn("--hotwords-file /hotwords.txt", result.stdout)
+                self.assertNotIn("语音识别", result.stdout)
+            missing = check(config, "test.wav", "missing", "--hotwords-file", "absent")
+            self.assertNotEqual(missing.returncode, 0)
+            duplicate = check(config, "test.wav", "duplicate", *paths[0], *paths[1])
+            self.assertNotEqual(duplicate.returncode, 0)
+            self.assertEqual(check(config, "test.wav", "plain").returncode, 0)
             result = check(config, "--choose-meeting", "test.TextGrid", "out")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("choose-meeting /reference.TextGrid /sweep-0", result.stdout)
@@ -314,10 +327,67 @@ esac
                     )
                     self.assertEqual(len(frame_windows(3600 * SR, opts.chunk_sec)), 30)
 
+    def test_hotword_file_and_input_limits(self):
+        from run import read_hotwords
+
+        with tempfile.TemporaryDirectory() as folder:
+            terms = Path(folder) / "terms.txt"
+            terms.write_bytes("\ufeff 语音识别\r\n\n MOSS AMX \n".encode())
+            self.assertEqual(read_hotwords(terms), "语音识别，MOSS AMX")
+            terms.write_text("语音识别, 测试", encoding="utf-8")
+            self.assertEqual(read_hotwords(terms), "语音识别, 测试")
+            for bad in (
+                b"", b" \r\n", b"a\tb", b"a\0b", b"\xff", b"<|im_end|>", b"test|>",
+                b"x" * (25 * 1024 + 1), b"x\n" * 9000,
+            ):
+                terms.write_bytes(bad)
+                with self.assertRaises(ValueError):
+                    read_hotwords(terms)
+
+    def test_hotwords_private_and_reused_by_each_group(self):
+        import run
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            wav = root / "input.wav"
+            with wave.open(str(wav), "wb") as writer:
+                writer.setparams((1, 2, SR, 0, "NONE", ""))
+                writer.writeframes(bytes(2 * (60 * SR + 100)))
+            path = root / "words.txt"
+            path.write_text("语音识别\nMOSS AMX", encoding="utf-8")
+            for hinted in (True, False):
+                out = root / f"{hinted}.json"
+                argv = [
+                    "run.py", str(wav), "--cli", "cli", "--model", "model",
+                    "--out", str(out), "--chunk-sec", "30", "--workers", "2", "--group-chunks", "1",
+                ]
+                if hinted:
+                    argv.extend(["--hotwords-file", str(path)])
+                with (
+                    patch.object(sys, "argv", argv),
+                    patch.object(sys, "stdout", io.StringIO()),
+                    patch.object(run, "read_hotwords", wraps=run.read_hotwords) as read,
+                    patch(
+                        "run.subprocess.run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")
+                    ) as call,
+                    patch.object(run, "parse_run", side_effect=lambda *_: ([], {"decode_s": 0})),
+                ):
+                    run.main()
+                self.assertEqual(read.call_count, int(hinted))
+                self.assertEqual(call.call_count, 3)
+                for invocation in call.call_args_list:
+                    command = invocation.args[0]
+                    self.assertEqual("--hotwords-stdin" in command, hinted)
+                    self.assertEqual(invocation.kwargs["input"], "语音识别，MOSS AMX" if hinted else None)
+                    self.assertNotIn("语音识别", str(command))
+                self.assertNotIn("语音识别", out.read_text())
+                self.assertEqual(json.loads(out.read_text())["profile"]["hotwords"], hinted)
+
     def test_sweep_forwards_default_and_explicit_window(self):
         import sweep
 
-        for flags, seconds in (([], "120"), (["--chunk-sec", "60"], "60")):
+        cases = (([], "120"), (["--chunk-sec", "60", "--hotwords-file", "terms.txt"], "60"))
+        for flags, seconds in cases:
             argv = [
                 "sweep.py", "input.wav", "--cli", "cli", "--model", "model",
                 "--out", "output", "--config", "2x4x4", "--dry-run", *flags,
@@ -330,6 +400,9 @@ esac
                 sweep.main()
             cmd = json.loads(out.getvalue())["commands"]["2x4x4"]
             self.assertEqual(cmd[cmd.index("--chunk-sec") + 1], seconds)
+            self.assertEqual("--hotwords-file" in cmd, bool(flags))
+            if flags:
+                self.assertEqual(cmd[cmd.index("--hotwords-file") + 1], "terms.txt")
 
     def test_xeon_presets_match_explicit_commands(self):
         import benchmark
@@ -420,7 +493,8 @@ esac
             wav.touch()
             grid = wav.with_suffix(".TextGrid")
             grid.touch()
-            for index, flags in enumerate(([], ["--no-reference"], ["--textgrid", str(grid)])):
+            cases = ([], ["--no-reference", "--hotwords-file", "terms.txt"], ["--textgrid", str(grid)])
+            for index, flags in enumerate(cases):
                 argv = ["benchmark.py", str(root), str(wav), str(root / str(index)), *flags]
                 with (
                     patch.object(sys, "argv", argv),
@@ -432,6 +506,9 @@ esac
                 expected = "--no-reference" not in flags
                 self.assertEqual("--textgrid" in command, expected)
                 self.assertEqual(str(grid) in command, expected)
+                self.assertEqual("--hotwords-file" in command, "--hotwords-file" in flags)
+                if "--hotwords-file" in flags:
+                    self.assertEqual(command[command.index("--hotwords-file") + 1], "terms.txt")
             with (
                 patch.object(sys, "argv", argv + ["--no-reference"]),
                 patch.object(sys, "stderr", io.StringIO()),

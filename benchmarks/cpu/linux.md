@@ -24,6 +24,18 @@ cat hour/compare/comparison.csv
 
 在 4 核 8 线程的来宾系统上，`xeon-8-draft` 默认给两个进程各分配每个物理核上的一个线程。用 `--no-spread-smt` 可对照把同核线程放在同一进程的方式。用 `--no-pin` 则交给 Linux 调度。程序不会更改主机 SMT 设置。
 
+### 会议热词
+
+使用包含热词支持的同版镜像和脚本。将热词逐行写入 UTF-8 文本后，脚本只读挂载指定文件。词表应用于所有窗口。
+
+```bash
+printf '%s\n' '语音识别' 'MOSS AMX' > terms.txt
+bash verify-8vcpu.sh --no-reference --compare meeting.wav with-terms \
+  --preset xeon-8-draft --hotwords-file terms.txt
+```
+
+文件和拼接后的词表分别最多 25 KiB，编码后的提示还需满足模型的窗口预算。对照不同解码方式时请使用同一份词表。
+
 ### 核对加速前后每个 token
 
 准备与录音对应的人工标注，先跑一次逐步解码，再跑三次加速版。只在最后一步挂载标注。目录名不能与已有结果重复。

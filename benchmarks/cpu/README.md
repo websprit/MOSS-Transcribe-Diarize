@@ -26,6 +26,26 @@ cat "$WORK/screen/comparison.csv"
 
 `setup.sh` 会检查来宾 CPU 特性、构建本机程序、执行 AMX 完整自检，再下载并校验模型。首次准备需要访问 GitHub、PyPI 和 Hugging Face。模型准备完成后可断网推理。纯 CPU 构建与仿真使用新的工作目录，把最后一个参数改成 `cpu` 或 `simulate`。仿真可在 Apple Silicon 上运行，计时不能代表 Xeon。CPU 模式仅跑基线。
 
+### 会议热词
+
+把项目名、人名或术语写入 UTF-8 文本，每行一个词。使用更新后构建的程序。默认提示词和 120 秒窗口沿用原配置。
+
+```bash
+printf '%s\n' '语音识别' 'MOSS AMX' > "$WORK/terms.txt"
+python "$BENCH/benchmark.py" "$WORK" meeting.wav "$WORK/with-terms" \
+  --preset xeon-8-draft --no-reference --hotwords-file "$WORK/terms.txt"
+```
+
+`run.py`、`sweep.py` 和 `benchmark.py` 都接受 `--hotwords-file`。`run.py` 在启动识别进程前读一次，忽略空行，用中文逗号连接各行。若已有一行用逗号分隔的词表，行内标点会保留。程序将 `热词提示：` 和词表追加到原提示末尾，逐窗使用。词表通过标准输入送入原生程序。测试计划会包含文件路径，转写正文和可选的词元轨迹仍可能包含这些词。
+
+文件和拼接后的词表分别最多 25 KiB。空词表、控制字符、保留标记和超过实际窗口提示预算的输入会报错。若直接运行原生程序，可用 `printf '%s' '语音识别，MOSS AMX' | "$WORK/build/moss-transcribe" transcribe "$WORK/models/mixed.gguf" meeting.wav --hotwords-stdin` 传入单行词表。
+
+带热词的非静音窗口若直接以 `[S` 开头，解码器会从 `[` 继续生成时间戳。遇到提前结束时，只有解析器已经读到起点、说话人和非空正文且尚在等待终点，才允许每窗再提示一次 `[`。时间、编号和正文均由模型生成。逐词解码和格式提议使用同一规则。原生输出保留原始时间，`run.py` 合并各窗时按实际时长裁剪并记录时间异常。省略词表时沿用原有解码流程。
+
+对于带热词的窗口，如果一段发言的起点已经超出最后一个非零采样至少 80 毫秒，且起点仍在窗内，程序会忽略这段落在纯数字静音尾部的发言。被忽略的段数记录在对应窗口的 `silent_tail_segments` 中。该检查保留任意强度的非零信号，不限定说话人数。开启 `--trace-tokens` 时仍保存原始生成词元。
+
+`build.sh` 会编译并执行无需模型的 `moss-check-hotwords` 测试，覆盖起止时间戳、每窗续写次数、静音和输入边界。可用 `python -m unittest discover -s "$BENCH" -p test_cpu.py` 复查 Python 参数和分窗处理。
+
 ### 用一小时连续会议复测 Xeon
 
 下列命令从原始 S01 录音取前 3,600 秒，保留四人的自然交接和重叠。转写时不传入人数或标注。换成自己的 16 kHz 单声道 PCM16 WAV 时，略过第一行并替换输入路径即可。

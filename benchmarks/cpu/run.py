@@ -33,6 +33,33 @@ def add_chunk_arg(parser, *, extended=False):
     )
 
 
+def add_hotwords_arg(parser):
+    parser.add_argument(
+        "--hotwords-file", type=Path,
+        help="UTF-8 vocabulary, one term per line. Sent to each decoder on stdin.",
+    )
+
+
+def read_hotwords(path):
+    limit = 25 * 1024
+    with path.open("rb") as src:
+        raw = src.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError("Hotword file exceeds 25 KiB")
+    try:
+        text = raw.decode("utf-8-sig").replace("\r\n", "\n")
+    except UnicodeDecodeError:
+        raise ValueError("Hotwords must be UTF-8") from None
+    if any((ord(ch) < 32 and ch != "\n") or 127 <= ord(ch) <= 159 for ch in text):
+        raise ValueError("Control character in hotwords")
+    terms = "，".join(word.strip() for word in text.split("\n") if word.strip())
+    if not terms or "<|" in terms or "|>" in terms:
+        raise ValueError("Empty hotwords or reserved token")
+    if len(terms.encode("utf-8")) > limit:
+        raise ValueError("Joined hotwords exceed 25 KiB")
+    return terms
+
+
 def default_max_new(chunk_seconds):
     return min(5120, max(1024, 24 * chunk_seconds))
 
@@ -574,7 +601,7 @@ def worker_input(src, dest, intervals, total_frames):
     return dest
 
 
-def worker(lane, groups, total_frames, args, tmp):
+def worker(lane, groups, total_frames, args, tmp, hotwords=None):
     opts = {k: v for k, v in os.environ.items() if not k.startswith("MTD_")}
     opts.update(
         MTD_DEVICE="cpu",
@@ -628,8 +655,10 @@ def worker(lane, groups, total_frames, args, tmp):
             "--format",
             "chunks-json",
         ]
+        if hotwords is not None:
+            cmd.append("--hotwords-stdin")
         run = subprocess.run(
-            cmd, env=opts, capture_output=True, text=True, encoding="utf-8", check=False
+            cmd, env=opts, input=hotwords, capture_output=True, text=True, encoding="utf-8", check=False
         )
         if args.logs:
             (args.logs / f"{intervals[0][0]}.log").write_text(
@@ -695,6 +724,8 @@ def merge(chunks, links, anomalies=None):
 
 def transcribe(args):
     start = time.perf_counter()
+    # Read once so every lane and subsequent group sees the same vocabulary.
+    hotwords = read_hotwords(args.hotwords_file) if args.hotwords_file else None
     with wave.open(str(args.wav), "rb") as reader:
         if (reader.getnchannels(), reader.getsampwidth(), reader.getframerate()) != (
             1,
@@ -719,7 +750,7 @@ def transcribe(args):
         concurrent.futures.ThreadPoolExecutor(max_workers=len(groups)) as pool,
     ):
         def recognize(lane, group):
-            result = worker(lane, group, frames, args, Path(tmp))
+            result = worker(lane, group, frames, args, Path(tmp), hotwords)
             return result, time.perf_counter()
 
         jobs = [pool.submit(recognize, i, g) for i, g in enumerate(groups)]
@@ -775,6 +806,7 @@ def transcribe(args):
     simulated = args.simulate_amx or os.environ.get("MOSS_TRANSLATED_TEST") == "1"
     profile = {
         "model": args.model.name,
+        "hotwords": hotwords is not None,
         "workers": len(groups),
         "schedule": args.schedule,
         "threads_per_worker": args.threads,
@@ -876,6 +908,7 @@ def main():
         help="Maximum chunks per CLI launch",
     )
     add_chunk_arg(parser, extended=True)
+    add_hotwords_arg(parser)
     parser.add_argument("--max-new", type=positive)
     parser.add_argument("--prefill", type=positive, default=512)
     parser.add_argument("--bwin", type=int, choices=(1, 2), default=1)

@@ -1,0 +1,15 @@
+--- a/src/transcript_parser.hpp
++++ b/src/transcript_parser.hpp
+@@ -34,6 +34,12 @@
+     std::vector<TranscriptSegment> feed(const std::string& chunk);
+     void feed_into(const std::string& chunk,
+                    const std::function<void(const TranscriptSegment&)>& emit);
++    // Inspect before close() resets the parser. A partial timestamp, empty
++    // turn or already completed segment must not trigger another prediction.
++    bool awaiting_end_timestamp() const {
++        return state_ == READ_TEXT && text_.find_first_not_of(" \t\n\r\f\v") != std::string::npos;
++    }
++
+     // Finish the stream and return a final segment if one is complete.
+     std::vector<TranscriptSegment> close();
+     void close_into(const std::function<void(const TranscriptSegment&)>& emit);

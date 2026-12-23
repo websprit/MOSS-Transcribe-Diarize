@@ -164,7 +164,7 @@ class Audio {
                          (unsigned long long)tiles.count());
 #endif
     }
-    std::vector<float> prompt(const float *pcm, int samples) {
+    std::vector<float> prompt(const float *pcm, int samples, const std::string &instruction) {
         const int size = c.feat_n_samples;
         const int stride = 2 * c.feat_hop * c.audio_merge_size;
         require(size == 480000 && stride == 1280 && samples > 0, "invalid 16 kHz input or model");
@@ -193,7 +193,7 @@ class Audio {
         std::vector<float> embeddings;
         adaptor.apply(encoded, tokens * c.audio_merge_size, c.audio_d_model, embeddings, n, hidden);
         require(n == tokens && hidden == c.text_hidden, "audio adapter shape mismatch");
-        auto ids = mt::build_input_ids(tokenizer, c, c.default_prompt, n);
+        auto ids = mt::build_input_ids(tokenizer, c, instruction, n);
         auto matrix = mt::fuse_embeds(weights.model, ids, embeddings, n, hidden, c.audio_token_id);
         require(!matrix.empty() && matrix.size() == ids.size() * hidden, "cannot build MOSS prompt");
         return matrix;

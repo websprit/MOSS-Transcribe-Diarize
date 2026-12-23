@@ -427,6 +427,8 @@ To add hotwords, append a short hint to the default prompt:
 请将音频转写为文本，每一段需以起始时间戳和说话人编号（[S01]、[S02]、[S03]…）开头，正文为对应的语音内容，并在段末标注结束时间戳，以清晰标明该段语音范围。热词提示：热词1, 热词2, 热词3
 ```
 
+For the [CPU and AMX runner](benchmarks/cpu/README.md#会议热词), pass `--hotwords-file terms.txt` with one UTF-8 term per line. The runner adds the hint to every window.
+
 More prompt recipes are available in [examples/prompts.md](examples/prompts.md). The same prompt can be passed to `build_transcription_messages`, `mtd-subtitle`, and `mtd-subtitle-web`.
 
 ### Subtitle Web App

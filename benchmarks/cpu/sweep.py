@@ -14,7 +14,7 @@ from pathlib import Path
 
 from host import choose_cores, core_groups, describe, measured
 from review import token_digest
-from run import SCHEDULES, add_chunk_arg, add_tile_args, check_tile_args, draft_flags
+from run import SCHEDULES, add_chunk_arg, add_hotwords_arg, add_tile_args, check_tile_args, draft_flags
 
 
 def parse_config(text):
@@ -97,6 +97,8 @@ def commands(args, groups):
             "--group-chunks",
             str(args.group_chunks),
         ]
+        if args.hotwords_file:
+            argv.extend(["--hotwords-file", str(args.hotwords_file)])
         if args.max_new is not None:
             argv += ["--max-new", str(args.max_new)]
         if args.amx:
@@ -191,6 +193,7 @@ def main():
     p.add_argument("--kv", choices=["f16", "q8"], default="f16")
     p.add_argument("--static-kv", action="store_true")
     add_chunk_arg(p)
+    add_hotwords_arg(p)
     p.add_argument("--prefill", type=int, default=512, help="Tokens per prefill step")
     p.add_argument(
         "--bwin",

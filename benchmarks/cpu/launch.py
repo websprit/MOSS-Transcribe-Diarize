@@ -99,7 +99,7 @@ def main(argv):
         from run import DEFAULT_CHUNK_SECONDS
 
         print(f"""Offline MOSS inference. Input must be 16 kHz mono PCM16 WAV.
-  run input.wav --out /work/transcript.json
+  run input.wav --out /work/transcript.json [--hotwords-file /work/terms.txt]
   sweep input.wav --out /work/bench [--pin --smt] [--config 2x4x4] [--repeats 3]
   kernel [threads] [repeats] [--encoder] [--amx | --int8-encoder] [--head-attn]
   kernel [threads] [repeats] --amx-encoder int8 [--head-attn | --amx-attn]

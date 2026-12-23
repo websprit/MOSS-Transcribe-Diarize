@@ -418,6 +418,8 @@ MOSS-Transcribe-Diarize 仍是 OpenMOSS 基于 Apache-2.0 发布的模型；FunA
 请将音频转写为文本，每一段需以起始时间戳和说话人编号（[S01]、[S02]、[S03]…）开头，正文为对应的语音内容，并在段末标注结束时间戳，以清晰标明该段语音范围。热词提示：热词1, 热词2, 热词3
 ```
 
+[CPU 和 AMX 版](benchmarks/cpu/README.md#会议热词)可传入 `--hotwords-file terms.txt`。词表使用 UTF-8 编码，每行一个词，应用于所有窗口。
+
 更多 prompt 用例见 [examples/prompts.md](examples/prompts.md)。同一个 prompt 可传入 `build_transcription_messages`、`mtd-subtitle` 与 `mtd-subtitle-web`。
 
 ### 字幕 Web 应用
