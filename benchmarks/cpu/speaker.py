@@ -393,12 +393,15 @@ def refine_recurring(samples, durations, windows, labels, centers):
         )
 
 
-def resolve_duplicate_anchors(samples, durations, windows, labels, centers, mapping):
+def resolve_duplicate_anchors(
+    samples, durations, windows, labels, centers, mapping, similarity
+):
     """Check uncertain duplicate IDs against evidence outside their window.
 
     A local split is often real noise. Only consider an absent voice if
     both tracks were heard separately in at least two *other* windows.
     Frozen centers and support sets keep one repair from enabling another.
+    Recheck weak one-window matches only after these moves are final.
     """
     assigned = mapping[labels]
     groups = defaultdict(lambda: defaultdict(list))
@@ -447,6 +450,26 @@ def resolve_duplicate_anchors(samples, durations, windows, labels, centers, mapp
         for other, requests_for_voice in requests.items():
             if len(requests_for_voice) == 1:
                 assigned[requests_for_voice[0]] = other
+
+        # The relaxed return threshold is for a missing voice. If the
+        # resident is already represented here after the review, require
+        # ordinary similarity to its center or a local anchor before
+        # folding in a one-window guest. Only core anchors can veto a fold.
+        for track, members in present.items():
+            if len(members) < 2:
+                continue
+            core = [i for i in members if labels[i] == assigned[i] == track]
+            if not core:
+                continue
+            for i in members:
+                source = labels[i]
+                if source == track or assigned[i] != track:
+                    continue
+                if (
+                    centers[source] @ centers[track] < similarity
+                    and np.max(samples[core] @ centers[source]) < similarity
+                ):
+                    assigned[i] = source
     return assigned
 
 
@@ -492,7 +515,7 @@ def cluster(features, similarity=0.55, min_seconds=5.0, *, recurrent=False, chun
         durations = np.array([items[i][3] for i in anchors])
         refine_recurring(samples, durations, windows, labels, centers)
         labels = resolve_duplicate_anchors(
-            samples, durations, windows, labels, centers, mapping
+            samples, durations, windows, labels, centers, mapping, similarity
         )
     # A singleton already matched to a recurring speaker must not compete
     # as a separate prototype for short turns.

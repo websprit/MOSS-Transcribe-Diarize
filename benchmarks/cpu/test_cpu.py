@@ -1777,6 +1777,43 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
             self.assertEqual(len({s for row in linked for s in row.values()}), n + 1)
             self.assertEqual(linked[1], {})
 
+    def test_single_window_guest_does_not_replace_a_present_speaker(self):
+        a, b = np.eye(2)
+        # Above the return threshold but too weak for average linkage.
+        visitor = np.array([0.45, -np.sqrt(1 - 0.45**2)])
+        for window in range(3):
+            for first in (True, False):
+                features = [{"a": (a, 9), "b": (b, 8)} for _ in range(3)]
+                guest = {"temporary": (visitor, 7)}
+                current = features[window]
+                features[window] = guest | current if first else current | guest
+                features.append({"reply": (visitor, 0.5)})
+                links = cluster(features, recurrent=True)
+                known = {track["a"] for track in links[:3]}
+                self.assertEqual(len(known), 1)
+                other = {track["b"] for track in links[:3]}
+                self.assertEqual(len(other), 1)
+                self.assertTrue(known.isdisjoint(other))
+                self.assertNotIn(links[window]["temporary"], known | other)
+                self.assertEqual(links[-1]["reply"], links[window]["temporary"])
+
+        # The same evidence is sufficient when the regular is absent.
+        pair = {"a": (a, 9), "b": (b, 8)}
+        links = cluster([pair, pair, {"x": (visitor, 7), "b": (b, 8)}], recurrent=True)
+        self.assertEqual(links[-1]["x"], links[0]["a"])
+
+    def test_strong_local_match_can_reunite_an_isolated_split(self):
+        a = (np.array([1.0, 0.0]), 8)
+        # A local split after a microphone change. The two local clips
+        # agree at 0.78 even though the final one scores 0.52 globally.
+        local = (np.array([np.sqrt(0.75), -0.5]), 8)
+        extra = (np.array([0.37, -np.sqrt(1 - 0.37**2)]), 8)
+        windows = [{"a": a}, {"a": a}, {"first": local, "second": extra}]
+        separate = cluster(windows)
+        self.assertNotEqual(separate[-1]["first"], separate[-1]["second"])
+        links = cluster(windows, recurrent=True)
+        self.assertEqual(set(links[-1].values()), {links[0]["a"]})
+
     def test_quarter_second_reply_keeps_its_voice_across_windows(self):
         class Fake(CamPlus):
             def __init__(self):
