@@ -1698,6 +1698,33 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
             self.assertNotEqual(link[0]["a"], link[0]["b"])
             self.assertEqual(link, [link[0]] * 3)
 
+    def test_retry_does_not_split_a_supported_pair_into_three_voices(self):
+        # The middle timbre bridges two otherwise stable pairs. Suppressing
+        # all within-window similarity splits the pair halfway through.
+        samples = np.array([
+            [[0.94, 0.04, 0.33], [0.89, 0.44, -0.11]],
+            [[0.94, 0.16, -0.29], [0.92, 0.38, 0.05]],
+            [[0.96, 0.27, -0.04], [0.64, 0.77, 0.08]],
+            [[0.96, 0.25, -0.09], [0.66, 0.75, 0.06]],
+        ])
+        samples /= np.linalg.norm(samples, axis=2, keepdims=True)
+        for order in (samples, samples[::-1]):
+            rows = [
+                {"a": (pair[i % 2], 8), "b": (pair[1 - i % 2], 8)}
+                for i, pair in enumerate(order)
+            ]
+            links = cluster(rows, recurrent=True)
+            self.assertNotEqual(links[0]["a"], links[0]["b"])
+            for i, row in enumerate(links):
+                self.assertEqual(row["ab"[i % 2]], links[0]["a"])
+                self.assertEqual(row["ba"[i % 2]], links[0]["b"])
+
+        # Alternating attendance can produce more speakers than any window.
+        a, b, c = np.eye(3)
+        rows = [{"x": (x, 8), "y": (y, 8)} for x, y in ((a, b), (a, c), (b, c))]
+        linked = cluster(rows, recurrent=True)
+        self.assertEqual(len({v for r in linked for v in r.values()}), 3)
+
     def test_two_occasional_splits_do_not_fragment_a_long_track(self):
         # The same voice changes microphone. Two windows alone have
         # labels for both timbres, with strong agreement elsewhere.
@@ -1813,6 +1840,54 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
         self.assertNotEqual(separate[-1]["first"], separate[-1]["second"])
         links = cluster(windows, recurrent=True)
         self.assertEqual(set(links[-1].values()), {links[0]["a"]})
+
+    def test_recurring_short_participant_retains_a_distinct_voice(self):
+        a, b = np.eye(2)
+        guest = 0.45 * a + np.sqrt(1 - 0.45**2) * b
+        for seconds in ([4.6, 3.81], [2.5, 2.5], [2.0, 2.0, 2.0]):
+            for reverse in (True, False):
+                rows = []
+                for i, t in enumerate(seconds):
+                    x, y = ("y", "x") if (i % 2) ^ reverse else ("x", "y")
+                    rows.append(dict(sorted({x: (a, 8), y: (guest, t)}.items())))
+                # A later reply may be too short to establish a new voice.
+                rows.extend([{}, {"x": (guest, 0.25)}])
+                links = cluster(rows, recurrent=True)
+                for i, row in enumerate(rows[:-2]):
+                    regular, visitor = sorted(row, key=lambda k: -row[k][1])
+                    self.assertNotEqual(links[i][regular], links[-1]["x"])
+                    self.assertEqual(links[i][visitor], links[-1]["x"])
+                self.assertEqual(len({v for r in links for v in r.values()}), 2)
+
+    def test_short_tracks_need_consistent_independent_evidence(self):
+        a, b = np.eye(2)
+        long = (a, 8)
+        short = (b, 4)
+        for rows in [
+            [{"a": long, "x": short, "y": short}, {"a": long}],  # one window
+            [{"a": long, "x": short}, {"a": long}, {"x": short}],  # return
+            [{"a": long, "x": (b, 2)}] * 2,  # insufficient total duration
+            [{"a": long, "x": (a, 4)}] * 2,  # same voice split twice
+            [{"a": long, "x": short}, {"a": long, "y": (-b, 3)}],  # disagree
+        ]:
+            links = cluster(rows, recurrent=True)
+            self.assertEqual(len({v for r in links for v in r.values()}), 1)
+
+    def test_concurrent_short_participants_do_not_chain_through_an_intermediate(self):
+        a, b, c = np.eye(3)
+        pairs = [{"a": (a, 8), "b": (b, 3), "c": (c, 3)},
+                 {"b": (c, 3), "a": (a, 8), "c": (b, 3)}]
+        links = cluster(pairs, recurrent=True)
+        self.assertEqual(len(set(links[0].values())), 3)
+        self.assertEqual(links[0]["b"], links[1]["c"])
+        self.assertEqual(links[0]["c"], links[1]["b"])
+        # The middle track matches both others, but the two ends disagree.
+        chain = [
+            {"a": (a, 8), "x": (b * np.cos(t) + c * np.sin(t), 3)}
+            for t in np.deg2rad([0, 32, 64])
+        ]
+        links = cluster(chain, recurrent=True)
+        self.assertEqual(len({v for r in links for v in r.values()}), 1)
 
     def test_quarter_second_reply_keeps_its_voice_across_windows(self):
         class Fake(CamPlus):

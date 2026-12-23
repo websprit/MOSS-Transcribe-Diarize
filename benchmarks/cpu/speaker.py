@@ -7,7 +7,7 @@ from the current recording. Reference transcripts are never used for linking.
 from __future__ import annotations
 
 import wave
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -18,6 +18,8 @@ SR = 16_000
 WIN = 299 * 160 + 400
 LONG_MATCH = 0.36
 SHORT_MATCH = 0.15
+PRIMARY_SECONDS = 2.0
+MAX_SHORT_CANDIDATES = 3072  # Match the service's quadratic workspace limit.
 # Maximum cosine loss to reconsider a duplicate, and the minimum lead
 # over the next correction. Never force a one-to-one match within a window.
 MAX_REASSIGN_LOSS = 0.10
@@ -250,7 +252,7 @@ class Tracker:
         matched = {}
         initial = not self.centers
         if initial:
-            primary = [k for k, (_, t) in features.items() if t >= 2]
+            primary = [k for k, (_, t) in features.items() if t >= PRIMARY_SECONDS]
             for k in primary or features:
                 matched[k] = self.add(*features[k])
         else:
@@ -334,6 +336,40 @@ def separate_recurring(tree, windows, cutoff):
     return conflict
 
 
+def fragments_recurring(samples, windows, first, retry, similarity):
+    """Reject a retry that fragments an independently observed cohort.
+
+    This is only a tie-break between two acoustic partitions. Rotating
+    attendance can still produce more voices than any individual window.
+    """
+    if retry.max() <= first.max():
+        return False
+
+    def recurring(labels):
+        groups = defaultdict(set)
+        for label, window in zip(labels, windows):
+            groups[label].add(window)
+        return {i: seen for i, seen in groups.items() if len(seen) > 1}
+
+    peak = max(Counter(windows).values())
+    original = recurring(first)
+    if peak < 2 or len(original) != peak or len(set.intersection(*original.values())) < 2:
+        return False
+    expanded = recurring(retry)
+    if len(expanded) <= peak:
+        return False
+    # A pair of similar voices with little evidence of separate attendance
+    # is insufficient to overturn two complete, distinct observations.
+    centers = {}
+    for label, seen in expanded.items():
+        center = unit(samples[retry == label].sum(axis=0))
+        for other, prior in centers.items():
+            if len(seen & expanded[other]) < 2 and center @ prior >= similarity:
+                return True
+        centers[label] = center
+    return False
+
+
 def link_anchors(samples, windows, similarity):
     from scipy.cluster.hierarchy import fcluster, linkage
     from scipy.spatial.distance import pdist
@@ -341,7 +377,9 @@ def link_anchors(samples, windows, similarity):
     cutoff = 1.0 - similarity
     distances = pdist(samples, metric="cosine")
     tree = linkage(distances, method="average")
-    if separate_recurring(tree, windows, cutoff):
+    conflict = separate_recurring(tree, windows, cutoff)
+    first = fcluster(tree, cutoff, criterion="distance") - 1
+    if conflict:
         # Simply cutting an ambiguous tree can strand fragments from its
         # earlier merges. Rebuild once without positive similarity between
         # local labels in a single window. Windows are in time order.
@@ -355,7 +393,10 @@ def link_anchors(samples, windows, similarity):
             offset += len(windows) - i - 1
         tree = linkage(distances, method="average")
         separate_recurring(tree, windows, cutoff)
-    return fcluster(tree, cutoff, criterion="distance") - 1
+        retry = fcluster(tree, cutoff, criterion="distance") - 1
+        if not fragments_recurring(samples, windows, first, retry, similarity):
+            return retry
+    return first
 
 
 def refine_recurring(samples, durations, windows, labels, centers):
@@ -473,6 +514,52 @@ def resolve_duplicate_anchors(
     return assigned
 
 
+def recover_short_speakers(items, anchors, centers, assigned, similarity, min_seconds):
+    """Pool repeated short voices without moving established long tracks.
+
+    A weak match to a speaker already present is a possible missing voice.
+    Require a full anchor's worth of mutually matching speech from different
+    windows. An isolated reply may use that new center but cannot create it.
+    """
+    local = defaultdict(list)
+    for i in anchors:
+        local[items[i][0]].append(i)
+    candidates = []
+    weak = []
+    for i, (window, _, x, seconds) in enumerate(items):
+        if seconds >= min_seconds or x @ centers[assigned[i]] >= similarity:
+            continue
+        here = local.get(window, ())
+        if any(x @ items[j][2] >= similarity for j in here):
+            continue
+        weak.append(i)
+        if seconds >= PRIMARY_SECONDS and any(assigned[i] == assigned[j] for j in here):
+            candidates.append(i)
+    if not 2 <= len(candidates) <= MAX_SHORT_CANDIDATES:
+        return
+
+    samples = np.stack([items[i][2] for i in candidates])
+    windows = [items[i][0] for i in candidates]
+    groups = link_anchors(samples, windows, similarity)
+    extra = []
+    for label in np.unique(groups):
+        members = np.flatnonzero(groups == label)
+        if len({windows[j] for j in members}) != len(members):
+            continue
+        seconds = np.array([items[candidates[j]][3] for j in members])
+        if seconds.sum() < min_seconds:
+            continue
+        # Average linkage alone could join a chain of dissimilar voices.
+        vectors = samples[members]
+        if np.min(vectors @ vectors.T) >= similarity:
+            extra.append(unit(seconds @ vectors))
+    if extra:
+        scores = np.stack([items[i][2] for i in weak]) @ np.stack(extra).T
+        for i, row in zip(weak, scores):
+            if row.max() >= similarity:
+                assigned[i] = len(centers) + row.argmax()
+
+
 def overlapping_anchors(segments, local, anchors):
     """Tracks already speaking for most of an isolated short response."""
     own = [s for s in segments if s["speaker"] == local]
@@ -540,6 +627,8 @@ def cluster(features, similarity=0.55, min_seconds=5.0, *, recurrent=False, chun
                 choices = [j for j, k in enumerate(targets) if k not in busy and scores[i, j] > 0]
                 if choices:
                     assigned[i] = targets[max(choices, key=lambda j: scores[i, j])]
+    if recurrent:
+        recover_short_speakers(items, anchors, centers, assigned, similarity, min_seconds)
     ids = {}
     result = [{} for _ in features]
     for (idx, local, _, _), gid in zip(items, assigned):
