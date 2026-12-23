@@ -3,6 +3,7 @@
 #include "cpu_decode.hpp"
 #include "audio_io.hpp"
 #include "transcript_parser.hpp"
+#include <algorithm>
 #include <chrono>
 #include <thread>
 
@@ -32,12 +33,14 @@ class Pool {
 };
 
 struct Args {
-    int seconds = 60, slots = 4, max_new = 1440;
+    int seconds = 120, slots = 4, max_new = 0;
     ggml_type kv = GGML_TYPE_F16;
     Args(int argc, char **argv) {
         require(argc >= 4 && std::string(argv[1]) == "transcribe",
                 "usage: moss-transcribe transcribe MODEL.gguf AUDIO.wav [--chunk-sec SEC] "
-                "[--parallel-slots N] [--kv-f16|--kv-q8] [--max-new N] [--format chunks-json]");
+                "[--parallel-slots N] [--kv-f16|--kv-q8] [--max-new N] [--format chunks-json]\n"
+                "default: 120-second windows, 2880 generated tokens per window");
+        bool explicit_limit = false;
         for (int i = 4; i < argc; ++i) {
             std::string arg = argv[i];
             auto value = [&]() {
@@ -52,15 +55,20 @@ struct Args {
                 kv = GGML_TYPE_F16;
             else if (arg == "--kv-q8")
                 kv = GGML_TYPE_Q8_0;
-            else if (arg == "--max-new")
+            else if (arg == "--max-new") {
+                explicit_limit = true;
                 max_new = std::stoi(value());
-            else if (arg == "--format")
+            } else if (arg == "--format")
                 require(value() == "chunks-json", "expected chunks-json");
             else
                 throw std::invalid_argument("unknown argument " + arg);
         }
-        require(seconds >= 1 && seconds <= 240 && slots >= 1 && slots <= 16 && max_new >= 1 && max_new <= 5120,
+        require(seconds >= 1 && seconds <= 240 && slots >= 1 && slots <= 16,
                 "out-of-range chunk, slot or generation limit");
+        // Match run.py even when the standalone CLI is used without the wrapper.
+        if (!explicit_limit)
+            max_new = std::clamp(24 * seconds, 1024, 5120);
+        require(max_new >= 1 && max_new <= 5120, "out-of-range generation limit");
     }
 };
 std::string quote(const std::string &s) {

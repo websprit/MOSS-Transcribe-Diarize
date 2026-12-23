@@ -68,7 +68,7 @@ python "$BENCH/choose_meeting.py" "$WORK/raw/S01.TextGrid" \
 
 ### 自选内核和线程布局
 
-默认依次运行 `baseline`、`int8-off`、`int8-int8`、`int8-bf16`、`bf16-bf16`。模式的前后部分分别是编码器和预填充。可用 `--mode` 指定其他组合，`int8g` 按 256 个输入通道分别缩放。对照组沿用同一个二进制、同一份 Q8/Q4 模型和同一批量解码实现。单独加 `--amx-attn` 时，仅对照组以外的配置切换到 BF16 注意力。默认 60 秒切窗，2 进程 × 每进程 4 线程 × 4 个解码槽。槽位共享一个线程池。
+默认依次运行 `baseline`、`int8-off`、`int8-int8`、`int8-bf16`、`bf16-bf16`。模式的前后部分分别是编码器和预填充。可用 `--mode` 指定其他组合，`int8g` 按 256 个输入通道分别缩放。对照组沿用同一个二进制、同一份 Q8/Q4 模型和同一批量解码实现。单独加 `--amx-attn` 时，仅对照组以外的配置切换到 BF16 注意力。默认 120 秒切窗，2 进程 × 每进程 4 线程 × 4 个解码槽。槽位共享一个线程池。
 
 ```bash
 # 用入围的格式继续测注意力与并行度，示例用 int8-bf16
@@ -167,18 +167,20 @@ python "$BENCH/check_slots.py" "$WORK" "$WORK/wav/s01-1h.wav" \
 
 ## 2. 处理一条录音
 
+CPU 转写默认每 120 秒生成一次。连续一小时共 30 窗，尾段不足 120 秒时保留实际长度。C++ 命令行、`run.py`、`sweep.py`、`benchmark.py`、离线镜像和 `hf_cpu.py` 的会议模式都使用这个默认值。需要其他窗长时传 `--chunk-sec`，例如 `--chunk-sec 60`。模型内部的 30 秒声学块保持不变。
+
 输入限定 16 kHz 单声道、16 位有符号 PCM WAV。其他格式先转为规范 WAV，例如 `ffmpeg -i input.m4a -ac 1 -ar 16000 -c:a pcm_s16le meeting.wav`。下面示例适合开始测试，线程和槽位还需根据机器调整。
 
 ```bash
 python "$BENCH/run.py" meeting.wav --cli "$CLI" --model "$MODEL" \
-  --chunk-sec 60 --workers 2 --threads 4 --slots 4 --kv f16 --repack \
+  --workers 2 --threads 4 --slots 4 --kv f16 --repack \
   --cam "$CAM" --link offline --cam-workers 8 --cam-threads 1 --logs "$WORK/logs" --out "$WORK/meeting.json"
 ```
 
 - 文件中有 `profile`、每次 CLI 执行的 `runs`、逐窗口 `windows`、带绝对时间戳的 `segments`。输出文件存在时停止，便于留存对照。逐窗片段从 0 开始编号。 `speaker` 为合并后的说话人，`local_speaker` 保留原标签。发言人编号不代表实名。
 - `--workers` 创建多个独立 CLI 进程，`--threads` 指每个进程的 ggml 线程数，`--slots` 指每个进程并行解码的片段数。解码槽共享权重，不单独拥有一组 CPU 线程。脚本会清除继承的 `MTD_*` 环境变量，显式选择 CPU 和参数。槽位不符、缺段、缺少结束标记或超出生成预算时会返回失败。
 - `--group-chunks` 默认 30。一个进程一次最多读入这么多窗口，再依次处理它负责的其余窗口组。降低它可以减少 PCM 峰值，但会增加模型加载次数。跨组使用同一录音的声纹。当前按时间均分任务，各进程结束后集中合并。
-- `--max-new` 是每片段的生成上限，默认 60 秒为 1440，120 秒为 2880。多槽最多 3072。密集语音触顶时先缩短窗口或增加预算，禁止把截断输出当加速结果。`--prefill` 默认 512，`--bwin` 是编码器一次合并的 30 秒窗口数，默认 1。
+- `--max-new` 是每片段的生成上限，默认 120 秒对应 2,880 个词元。指定 60 秒时为 1,440。多槽最多 3072。密集语音触顶时先缩短窗口或增加预算，禁止把截断输出当加速结果。`--prefill` 默认 512，`--bwin` 是编码器一次合并的 30 秒窗口数，默认 1。
 - `--link offline` 对同一窗口内同一说话人的干净发言提取 CAM++ 特征，在全场按余弦距离做平均连接层次聚类。默认以至少 5 秒的发言建簇，相似度阈值 0.55，短发言分配给最近的中心。有效样本太少时回退到顺序匹配。`run.py --link online` 可用作逐窗贪心匹配对照。`--cam` 接受输入 `x [N,T,80]` 或 `fbank [1,1,300,80]`、输出 192 维的 CAM++ ONNX。
 - `--link recurrent` 在离线聚类后复核只在一个窗口有长发言的簇。只有与其他窗口反复出现的声纹中心的余弦相似度达到 0.36，才沿用最相近者的编号。该值沿用顺序匹配长发言的阈值。同一窗口的多个局部编号合计只算一次，已合并的簇不再参与其他合并。算法没有目标人数。多人音色相似时仍可能合并过度，短暂来宾也可能被漏掉。
 - `--cam-workers` 控制同时提取声纹的窗口数，源码默认 1。`--cam-threads` 为 ONNX 会话内部并行度，源码默认 2。镜像默认 `--cam-workers 8 --cam-threads 1`。声纹阶段在 ASR 结束后运行。使用 `--static-kv` 可以提前预留单个槽位的 KV 上限，适用于频繁扩容的密集语音。
@@ -221,7 +223,7 @@ python "$BENCH/sweep.py" meeting.wav --cli "$CLI" --model "$MODEL" \
 python "$BENCH/decode_replay.py" "$WORK/hour/int8-bf16/2x4x4-0.json" > "$WORK/slots.csv"
 ```
 
-把示例路径改为实际那轮输出。仅适用于本分支默认 prompt、整 60 秒窗和混合 Q8/Q4 模型。该脚本在原始 JSON 上校验 EOS、每个窗口的生成量、输入分组和记录的活跃槽均值，只导出数值及调度名称。输出列 `total_steps`、`max_worker_steps`、`mean_active` 分别是解码总步数、最忙进程步数、平均活跃槽数。默认每进程每次最多 30 窗，可用 `--group-chunks` 改变假设。GB 各列的计算口径与限制见[一小时回放](../../docs/amx.md)。
+把示例路径改为实际那轮输出。脚本从 `profile.chunk_seconds` 读取窗长，支持本分支默认提示和混合 Q8/Q4 模型的完整 120 秒窗或 60 秒窗。带有不足整窗的尾段时会报错。该脚本在原始 JSON 上校验 EOS、每个窗口的生成量、输入分组和记录的活跃槽均值，只导出数值及调度名称。输出列 `total_steps`、`max_worker_steps`、`mean_active` 分别是解码总步数、最忙进程步数、平均活跃槽数。默认每进程每次最多 30 窗，可用 `--group-chunks` 改变假设。GB 各列的计算口径与限制见[一小时回放](../../docs/amx.md)。
 
 ### CPU 内核选择
 
@@ -234,7 +236,7 @@ python "$BENCH/decode_replay.py" "$WORK/hour/int8-bf16/2x4x4-0.json" > "$WORK/sl
 - 普通模式沿用 ggml。 `--repack` 从 CPU backend 获得 `CPU_REPACK` 缓冲区，额外保存兼容线性权重的打包副本。原权重保留给张量视图与 token 查表。混合文件在 AVX2 上重排 113 个矩阵，约多用 320 MiB。当前版本的 x86 重排内核覆盖 Q4_K 和 Q4_0，纯 Q8_0 或 F16 在 x86 上先去掉 `--repack`。
 - `--amx` 与 `--repack` 互斥，实验性使用 ggml 的 AMX INT8 权重布局。需在支持指令集的 Linux Intel 服务器上本地编译，并在 CPU 和操作系统都允许时使用。先运行 `"$WORK/build/moss-kernel-bench" 1 9 amx` 检查可用性、用时与数值误差，再对比真实录音。没有匹配的布局时会报错。编译通过不代表原生性能已验证。AVX2 通用二进制不会在新机器上自动增加 AMX 指令。
 - `kernel.cpp` 对单层 1024 × 6144 的合并 FFN 投影做驻留内存测试，输入行数是 1、2、4、8、128。计时前运行一次，`relative_l2` 表示打包与普通同精度权重输出的相对误差。单层时间受缓存命中、抢占和线程调度影响，不可直接外推端到端时间。
-- 如需官方模型对照，先在独立环境安装本仓库的 `torch-runtime` 和声纹依赖，下载并审查包含 Python 文件的完整 HF 快照，再将 `$HF` 指向该快照。此路径会运行模型代码。用 `python "$BENCH/hf_cpu.py" short.wav --model "$HF" --threads 8 --dtype fp32` 测官方 Transformers FP32 基线。将参数换为 `bf16` 可绕开应用层的强制 FP32。先确认主机有高效 BF16 指令，检查真实算子，再比较速度和质量。长会议加 `--cam "$CAM" --meeting-out "$WORK/hf-m0.json" --chunk-sec 60 --max-new 1440`，执行一遍同样的分段与声纹聚类。
+- 如需官方模型对照，先在独立环境安装本仓库的 `torch-runtime` 和声纹依赖，下载并审查包含 Python 文件的完整 HF 快照，再将 `$HF` 指向该快照。此路径会运行模型代码。用 `python "$BENCH/hf_cpu.py" short.wav --model "$HF" --threads 8 --dtype fp32` 测官方 Transformers FP32 基线。将参数换为 `bf16` 可绕开应用层的强制 FP32。先确认主机有高效 BF16 指令，检查真实算子，再比较速度和质量。长会议加 `--cam "$CAM" --meeting-out "$WORK/hf-m0.json"`，默认每 120 秒生成一次，每窗上限为 2,880 个词元。复现早期 60 秒对照时显式加 `--chunk-sec 60 --max-new 1440`。
 
 单独测 1,024 × 151,936 的共享词表投影可运行 `"$WORK/build/moss-kernel-bench" 4 5 vocab`。它重复 128 行权重构造同样尺寸的矩阵，避免先创建完整的浮点副本。[老款 EPYC 结果](results/oci-vocab.csv)仅适用于对应的 CPU 和进程配置。
 

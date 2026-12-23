@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 from host import choose_cores, core_groups, describe, measured
-from run import SCHEDULES, add_tile_args, check_tile_args
+from run import SCHEDULES, add_chunk_arg, add_tile_args, check_tile_args
 
 
 def parse_config(text):
@@ -188,7 +188,7 @@ def main():
     )
     p.add_argument("--kv", choices=["f16", "q8"], default="f16")
     p.add_argument("--static-kv", action="store_true")
-    p.add_argument("--chunk-sec", type=int, choices=(30, 60, 90, 120), default=60)
+    add_chunk_arg(p)
     p.add_argument("--prefill", type=int, default=512, help="Tokens per prefill step")
     p.add_argument(
         "--bwin",

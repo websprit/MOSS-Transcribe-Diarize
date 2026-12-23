@@ -130,9 +130,11 @@ class CpuTests(unittest.TestCase):
 
         # Slots start with 3 and 1 tokens. Refill the second with a zero
         # token window, then a 2-token window. Both finish at step three.
-        self.assertEqual(replay([3, 1, 0, 2], 2), (3, 6, 6 * 896))
+        self.assertEqual(replay([3, 1, 0, 2], 2), (3, 6, 6 * 1664))
+        self.assertEqual(replay([3, 1, 0, 2], 2, chunk_seconds=60), (3, 6, 6 * 896))
         self.assertEqual(replay([0, 0], 1), (0, 0, 0))
-        self.assertEqual(replay([38], 1), (38, 38, 37 * 896 + 960))
+        self.assertEqual(replay([38], 1, chunk_seconds=60), (38, 38, 37 * 896 + 960))
+        self.assertEqual(replay([27], 1), (27, 27, 26 * 1664 + 1728))
         rows = list(scenarios([3, 1, 0, 2], group_chunks=2))
         self.assertEqual(len(rows), 16)
         by_config = {(r["workers"], r["slots"], r["schedule"]): r for r in rows}
@@ -165,6 +167,19 @@ class CpuTests(unittest.TestCase):
             ],
         }
         self.assertEqual(verified_lengths(sample), [2, 3])
+        longer = {
+            "profile": dict(sample["profile"], chunk_seconds=120, audio_s=240),
+            "windows": [
+                {"offset": 0, "duration": 120, "generated": 2},
+                {"offset": 120, "duration": 120, "generated": 3},
+            ],
+            "runs": [dict(sample["runs"][0], input_offsets_s=[0, 120],
+                          amx_prefill_prompt_lengths=[1638, 1638])],
+        }
+        self.assertEqual(verified_lengths(longer), [2, 3])
+        longer["runs"][0]["amx_prefill_prompt_lengths"] = [859, 859]
+        with self.assertRaisesRegex(ValueError, "prompt lengths"):
+            verified_lengths(longer)
         for change in (
             {"mean_active_slots": 1.4},
             {"input_offsets_s": [0, 0]},
@@ -259,6 +274,52 @@ esac
             ids.write_text("moss-cpu:8vcpu\n")
             self.assertNotEqual(check(config).returncode, 0)
 
+    def test_window_default_budget_and_partial_tail(self):
+        import run
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for i, (flags, seconds, limit) in enumerate([
+                ([], 120, 2880),
+                (["--chunk-sec", "60"], 60, 1440),
+                (["--chunk-sec", "90", "--max-new", "1800"], 90, 1800),
+                (["--chunk-sec", "240"], 240, 5120),
+            ]):
+                argv = [
+                    "run.py", "input.wav", "--cli", "cli", "--model", "model",
+                    "--out", str(Path(tmp) / f"result-{i}.json"), *flags,
+                ]
+                with (
+                    patch.object(sys, "argv", argv),
+                    patch.object(sys, "stdout", io.StringIO()),
+                    patch.object(run, "transcribe", return_value={"profile": {}}) as transcribe,
+                ):
+                    run.main()
+                opts = transcribe.call_args.args[0]
+                self.assertEqual((opts.chunk_sec, opts.max_new), (seconds, limit))
+                if not flags:
+                    self.assertEqual(
+                        frame_windows(125 * SR, opts.chunk_sec),
+                        [(0, 120 * SR), (120 * SR, 125 * SR)],
+                    )
+                    self.assertEqual(len(frame_windows(3600 * SR, opts.chunk_sec)), 30)
+
+    def test_sweep_forwards_default_and_explicit_window(self):
+        import sweep
+
+        for flags, seconds in (([], "120"), (["--chunk-sec", "60"], "60")):
+            argv = [
+                "sweep.py", "input.wav", "--cli", "cli", "--model", "model",
+                "--out", "output", "--config", "2x4x4", "--dry-run", *flags,
+            ]
+            with (
+                patch.object(sys, "argv", argv),
+                patch.object(sys, "stdout", io.StringIO()) as out,
+                patch.object(sweep, "describe", return_value={}),
+            ):
+                sweep.main()
+            cmd = json.loads(out.getvalue())["commands"]["2x4x4"]
+            self.assertEqual(cmd[cmd.index("--chunk-sec") + 1], seconds)
+
     def test_xeon_presets_match_explicit_commands(self):
         import benchmark
 
@@ -292,7 +353,7 @@ esac
         self.assertEqual((normal["link"], normal["group_chunks"]), ("offline", 30))
         self.assertEqual(
             (normal["chunk_sec"], normal["prefill"], normal["schedule"], normal["vnni_gqa"]),
-            (60, 512, "contiguous", False),
+            (120, 512, "contiguous", False),
         )
         for bad in (
             "--config 1x8x4",
@@ -360,7 +421,7 @@ esac
         from sweep import parse_config
 
         self.assertEqual(parse_config("1x8x16"), (1, 8, 16))
-        self.assertEqual(replay([2] * 16, 16), (2, 32, 32 * 896))
+        self.assertEqual(replay([2] * 16, 16), (2, 32, 32 * 1664))
         for slots in ("00", "0", "01", "17", "100"):
             with self.assertRaises(ArgumentTypeError):
                 parse_config(f"1x8x{slots}")

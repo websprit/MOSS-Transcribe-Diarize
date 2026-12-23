@@ -96,7 +96,9 @@ def kernel_args(args):
 
 def main(argv):
     if not argv or argv[0] in ("-h", "--help"):
-        print("""Offline MOSS inference. Input must be 16 kHz mono PCM16 WAV.
+        from run import DEFAULT_CHUNK_SECONDS
+
+        print(f"""Offline MOSS inference. Input must be 16 kHz mono PCM16 WAV.
   run input.wav --out /work/transcript.json
   sweep input.wav --out /work/bench [--pin --smt] [--config 2x4x4] [--repeats 3]
   kernel [threads] [repeats] [--encoder] [--amx | --int8-encoder] [--head-attn]
@@ -117,7 +119,7 @@ def main(argv):
   meeting-report transcript.json reference.TextGrid
   choose-meeting reference.TextGrid sweep-directory [sweep-directory ...]
 
-Defaults: 2 workers x 4 threads x 4 slots, 60s windows, Q8/Q4 + CPU_REPACK,
+Defaults: 2 workers x 4 threads x 4 slots, {DEFAULT_CHUNK_SECONDS}s windows, Q8/Q4 + CPU_REPACK,
 F16 KV and offline CAM++ (8 workers x 1 thread). Use --plain to disable packing or --amx to try AMX.
 Use --amx-encoder int8 --amx-prefill bf16 to target only the two large matrix stages.
 Use --int8-encoder to test W7A8 projections with the supplied mixed model.

@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from review import review
-from run import SCHEDULES, add_attention_args, add_decode_args, positive
+from run import SCHEDULES, add_attention_args, add_chunk_arg, add_decode_args, positive
 from sweep import parse_config
 
 HERE = Path(__file__).resolve().parent
@@ -255,7 +255,7 @@ def main(bundle=None):
         help="Skip automatic .TextGrid discovery and scoring, even for a matching file.",
     )
     parser.add_argument("--link", choices=("offline", "recurrent"))
-    parser.add_argument("--chunk-sec", type=int, choices=(30, 60, 90, 120))
+    add_chunk_arg(parser)
     parser.add_argument("--group-chunks", type=positive)
     parser.add_argument("--prefill", type=positive)
     parser.add_argument(
@@ -297,11 +297,9 @@ def main(bundle=None):
         args.amx_attn = args.amx_prefill_attn = args.simd_gelu = True
         args.paired_gqa = args.vnni_decode = True
         args.vnni_gqa = fast
-        args.chunk_sec = args.chunk_sec or 120
         args.prefill = args.prefill or (1024 if fast or meeting else 512)
         args.schedule = args.schedule or "activity"
     else:
-        args.chunk_sec = args.chunk_sec or 60
         args.prefill = args.prefill or 512
         args.schedule = args.schedule or "contiguous"
     if args.vnni_gqa and not args.paired_gqa:

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import soundfile as sf
 import torch
-from run import SR, copy_audio, frame_windows, merge
+from run import SR, add_chunk_arg, copy_audio, default_max_new, frame_windows, merge
 from transformers import AutoModelForCausalLM, AutoProcessor
 
 from moss_transcribe_diarize import parse_transcript
@@ -102,7 +102,7 @@ def main():
     )
     p.add_argument("--threads", type=int, default=8)
     p.add_argument("--dtype", choices=["fp32", "bf16"], default="fp32")
-    p.add_argument("--max-new", type=int, default=2048)
+    p.add_argument("--max-new", type=int, help="Token limit (default: 2880 for 120 s meetings, 2048 for clips)")
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument(
         "--meeting-out",
@@ -110,8 +110,10 @@ def main():
         help="Run one full meeting in fixed windows and save JSON",
     )
     p.add_argument("--cam", type=Path)
-    p.add_argument("--chunk-sec", type=int, choices=(30, 60, 90, 120), default=60)
+    add_chunk_arg(p)
     args = p.parse_args()
+    if args.max_new is None:
+        args.max_new = max(2048, default_max_new(args.chunk_sec)) if args.meeting_out else 2048
     if not args.model.is_dir() or min(args.threads, args.max_new, args.repeats) < 1:
         p.error("Use a local model directory and positive counts")
     if bool(args.cam) != bool(args.meeting_out):

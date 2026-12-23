@@ -17,10 +17,23 @@ import wave
 from pathlib import Path
 
 SR = 16_000
+DEFAULT_CHUNK_SECONDS = 120
 SCHEDULES = ("contiguous", "interleave", "activity")
 RESULT = re.compile(
     r"CPU_RESULT chunk=(\d+) eos=(\d+) generated=(\d+) enc=([\d.]+)ms prefill=([\d.]+)ms"
 )
+
+
+def add_chunk_arg(parser, *, extended=False):
+    choices = (30, 60, 90, 120) + ((180, 240) if extended else ())
+    parser.add_argument(
+        "--chunk-sec", type=int, choices=choices, default=DEFAULT_CHUNK_SECONDS,
+        help="Transcription window in seconds (default: %(default)s)",
+    )
+
+
+def default_max_new(chunk_seconds):
+    return min(5120, max(1024, 24 * chunk_seconds))
 
 
 def frame_windows(frames, chunk_seconds):
@@ -664,9 +677,7 @@ def main():
         default=30,
         help="Maximum chunks per CLI launch",
     )
-    parser.add_argument(
-        "--chunk-sec", type=int, default=60, choices=(30, 60, 90, 120, 180, 240)
-    )
+    add_chunk_arg(parser, extended=True)
     parser.add_argument("--max-new", type=positive)
     parser.add_argument("--prefill", type=positive, default=512)
     parser.add_argument("--bwin", type=int, choices=(1, 2), default=1)
@@ -722,7 +733,7 @@ def main():
         parser.error("Recurrent speaker linking requires --cam")
     if not 0 < args.similarity < 1 or not 0 < args.min_seconds <= args.chunk_sec:
         parser.error("Invalid offline speaker linking thresholds")
-    args.max_new = args.max_new or min(5120, max(1024, 24 * args.chunk_sec))
+    args.max_new = args.max_new or default_max_new(args.chunk_sec)
     if not 256 <= args.max_new <= (5120 if args.slots == 1 else 3072):
         parser.error("Use --max-new 256..3072 for multiple slots, 256..5120 otherwise")
     if args.cpu_list and (
