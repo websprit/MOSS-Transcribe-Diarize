@@ -1940,6 +1940,80 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
         links = cluster(windows, recurrent=True)
         self.assertEqual(set(links[-1].values()), {links[0]["a"]})
 
+    def test_mutual_matches_preserve_a_short_reply_next_to_a_similar_voice(self):
+        # The long voices clear the normal merge threshold. The first
+        # reply is too short to participate in the original clustering.
+        a, b = np.array([1.0, 0.0]), np.array([0.6, 0.8])
+        reply = np.array([0.44, np.sqrt(1 - 0.44**2)])
+        first = {"a": (a, 10), "b": (reply, 4.7), "brief": (b, 0.25)}
+        second = {"a": (b, 8), "b": (a, 16)}
+        overlap = [
+            {"speaker": "a", "start": 0.0, "end": 9.0},
+            {"speaker": "b", "start": 8.5, "end": 26.0},
+        ]
+        timing = [{"segments": []}, {"segments": []}, {"segments": overlap}]
+        for reverse in (False, True):
+            rows = [second, {}, first] if reverse else [first, {}, second]
+            result = cluster(
+                rows, recurrent=True, chunks=timing[::-1] if reverse else timing
+            )
+            x, _, y = result[::-1] if reverse else result
+            self.assertNotEqual(x["a"], x["b"])
+            self.assertEqual(x["a"], y["b"])
+            self.assertEqual(x["b"], y["a"])
+            self.assertEqual(x["brief"], x["b"])
+        # Exactly tied fragments cannot be resolved using label order.
+        bisector = a + (b + reply) / np.linalg.norm(b + reply)
+        tied = dict(first, brief=(bisector / np.linalg.norm(bisector), 0.25))
+        x, _, _ = cluster([tied, {}, second], recurrent=True, chunks=timing)
+        self.assertEqual(x["a"], x["b"])
+        # A single person taking turns with two erroneous local labels
+        # can yield the same vectors. Only substantial overlap corroborates
+        # two voices. A timestamp discrepancy of 40 ms is insufficient.
+        for start in (8.96, 9.0, 9.5):
+            overlap[1]["start"] = start
+            x, _, _ = cluster([first, {}, second], recurrent=True, chunks=timing)
+            self.assertEqual(x["a"], x["b"])
+
+    def test_pair_review_preserves_uncertain_and_incomplete_groups(self):
+        a, b = np.array([1.0, 0.0]), np.array([0.6, 0.8])
+        near = np.array([np.sqrt(0.9975), 0.05])
+        timing = [
+            {"segments": []},
+            {
+                "segments": [
+                    {"speaker": "a", "start": 0.0, "end": 9.0},
+                    {"speaker": "b", "start": 8.5, "end": 26.0},
+                ]
+            },
+        ]
+        for voice, seconds, rest in [
+            (near, 4, {}),  # too similar to separate
+            (np.array([0.8, 0.6]), 4, {}),  # one consistent voice split twice
+            (b, 1.99, {}),  # a fragment cannot confirm a new voice
+            (b, 4, {"other": (a, 3)}),  # competing local split
+            (b, 4, {"brief": ((a + b) / np.linalg.norm(a + b), 0.25)}),
+        ]:
+            rows = [
+                {"a": (a, 10), "b": (voice, seconds), **rest},
+                {"a": (voice, 8), "b": (a, 16)},
+            ]
+            linked = cluster(rows, recurrent=True, chunks=timing)
+            self.assertEqual(len({v for row in linked for v in row.values()}), 1)
+        # Although the pairs are mutual, their variation (.22 + .24)
+        # exceeds the closest distance between them (.40).
+        x, y, u, v = np.linalg.cholesky(
+            [
+                [1.0, 0.5, 0.78, 0.6],
+                [0.5, 1.0, 0.5, 0.76],
+                [0.78, 0.5, 1.0, 0.6],
+                [0.6, 0.76, 0.6, 1.0],
+            ]
+        )
+        rows = [{"a": (x, 10), "b": (y, 4)}, {"a": (u, 8), "b": (v, 16)}]
+        linked = cluster(rows, recurrent=True, chunks=timing)
+        self.assertEqual(len({v for row in linked for v in row.values()}), 1)
+
     def test_recurring_short_participant_retains_a_distinct_voice(self):
         a, b = np.eye(2)
         guest = 0.45 * a + np.sqrt(1 - 0.45**2) * b

@@ -656,6 +656,92 @@ def recover_short_speakers(items, anchors, centers, assigned, similarity, min_se
                 assigned[i] = len(centers) + row.argmax()
 
 
+def distinct_pairs(pairs, best, top, scores, spans, similarity):
+    """Require independent separation and substantial overlapping speech."""
+    # Pair members are in window order. The first members of two
+    # different pairs always belong to the same window.
+    for pos, i in enumerate(pairs):
+        for j in pairs[:pos]:
+            k, other = best[i], best[j]
+            if min(scores[i, j], scores[k, other]) >= similarity:
+                return False
+            # The two within-pair distances together must cost less
+            # than even the closest cross-pair match.
+            closest = max(scores[i, j], scores[k, other], scores[i, other], scores[k, j])
+            if (1 - top[i]) + (1 - top[j]) >= 1 - closest:
+                return False
+            if not any(
+                min(b, d) - max(a, c) >= SR // 4
+                for u, v in ((i, j), (best[i], best[j]))
+                for a, b in spans[u]
+                for c, d in spans[v]
+            ):
+                return False
+    return True
+
+
+def separate_reciprocal_pairs(items, chunks, assigned, similarity, min_seconds):
+    """Recover a repeated local distinction lost at the long-turn cutoff.
+
+    A short reply cannot vote in the first pass. Check a collapsed track
+    observed in two windows only if every primary voice has an independent
+    mutual best match, including a long anchor on at least one side. Require
+    independent evidence of simultaneous speech after accounting for timing
+    jitter. Brief fragments never vote for a pair.
+    """
+    groups = defaultdict(list)
+    for i, track in enumerate(assigned):
+        groups[track].append(i)
+    next_id = int(assigned.max()) + 1
+    for members in groups.values():
+        if not 4 <= len(members) <= MAX_SHORT_CANDIDATES:
+            continue
+        if len({items[i][0] for i in members}) != 2:
+            continue
+        primary = [i for i in members if items[i][3] >= PRIMARY_SECONDS]
+        long = np.array([items[i][3] >= min_seconds for i in primary])
+        n = len(primary)
+        if n < 4 or n % 2 or not (n // 2 < long.sum() < n):
+            continue  # At least one long pair and one shorter reply.
+        x = np.stack([items[i][2] for i in primary])
+        scores = x @ x.T
+        np.fill_diagonal(scores, -np.inf)
+        best = scores.argmax(axis=1)
+        top = scores[np.arange(n), best]
+        scores[np.arange(n), best] = -np.inf
+        if (
+            np.any(top < similarity)
+            or np.any(top - scores.max(axis=1) < TURN_LEAD)
+            or not np.array_equal(best[best], np.arange(n))
+            or not np.all(long | long[best])
+            or any(items[i][0] == items[primary[j]][0] for i, j in zip(primary, best))
+        ):
+            continue
+        pairs = np.flatnonzero(np.arange(n) < best)
+        spans = []
+        for i in primary:
+            w, local = items[i][:2]
+            spans.append(
+                [
+                    (round(s["start"] * SR), round(s["end"] * SR))
+                    for s in chunks[w]["segments"]
+                    if s["speaker"] == local
+                ]
+            )
+        if not distinct_pairs(pairs, best, top, scores, spans, similarity):
+            continue
+        brief = [i for i in members if items[i][3] < PRIMARY_SECONDS]
+        if brief:
+            centers = np.stack([unit(x[i] + x[best[i]]) for i in pairs])
+            scores = np.stack([items[i][2] for i in brief]) @ centers.T
+            if np.any(np.diff(np.sort(scores, axis=1)[:, -2:]) < MIN_REASSIGN_LEAD):
+                continue
+            assigned[brief] = next_id + scores.argmax(axis=1)
+        for i in pairs:
+            assigned[primary[i]] = assigned[primary[best[i]]] = next_id
+            next_id += 1
+
+
 def isolated_turns(chunk):
     """Return clean, non-overlapping turns with a 100 ms guard on both sides."""
     spans = [
@@ -815,6 +901,8 @@ def cluster(features, similarity=0.55, min_seconds=5.0, *, recurrent=False, chun
                     assigned[i] = targets[max(choices, key=lambda j: scores[i, j])]
     if recurrent:
         recover_short_speakers(items, anchors, centers, assigned, similarity, min_seconds)
+        if chunks is not None:
+            separate_reciprocal_pairs(items, chunks, assigned, similarity, min_seconds)
     ids = {}
     result = [{} for _ in features]
     for (idx, local, _, _), gid in zip(items, assigned):
