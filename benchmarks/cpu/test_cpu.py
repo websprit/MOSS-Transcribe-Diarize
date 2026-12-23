@@ -1829,6 +1829,56 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
         links = cluster([pair, pair, {"x": (visitor, 7), "b": (b, 8)}], recurrent=True)
         self.assertEqual(links[-1]["x"], links[0]["a"])
 
+    def test_confirmed_similar_residents_protect_a_less_similar_guest(self):
+        a = (np.array([1.0, 0.0]), 9)
+        b = (np.array([0.8, 0.6]), 8)
+        guest = np.array([0.6, -0.8])
+        # A and B repeatedly speak separately at cosine 0.8. C is only
+        # 0.6 from A, still above the usual threshold for merging a split.
+        for windows in (2, 3, 6):
+            for index in range(windows):
+                for first in (False, True):
+                    rows = [{"a": a, "b": b} for _ in range(windows)]
+                    extra = {"x": (guest, 6)}
+                    row = rows[index]
+                    rows[index] = extra | row if first else row | extra
+                    rows.append({"a": (guest, 0.5)})
+                    links = cluster(rows, recurrent=True)
+                    self.assertEqual(links[index]["x"], links[-1]["a"])
+                    for t in ("a", "b"):
+                        self.assertEqual(len({u[t] for u in links[:-1]}), 1)
+                    self.assertEqual(len(set(links[index].values())), 3)
+
+        # A return in the absence of the usual speaker must still match.
+        pair = {"a": a, "b": b}
+        links = cluster([pair, pair, {"x": (guest, 6), "b": b}], recurrent=True)
+        self.assertEqual(links[2]["x"], links[0]["a"])
+
+    def test_no_extra_identity_for_a_tied_or_strong_split(self):
+        pair = {"a": (np.array([1.0, 0.0]), 9), "b": (np.array([0.8, 0.6]), 8)}
+        for similarity in (0.8, 0.99, 1.0):
+            extra = np.array([similarity, -np.sqrt(1 - similarity**2)])
+            split = pair | {"x": (extra, 6)}
+            links = cluster([pair, split, pair], recurrent=True)
+            self.assertEqual(links[1]["x"], links[0]["a"])
+            self.assertNotEqual(links[0]["a"], links[0]["b"])
+
+    def test_multiple_guest_claims_do_not_pick_the_first_window(self):
+        a, b, c = np.eye(3)
+        pair = {"a": (a, 9), "b": (0.8 * a + 0.6 * b, 8)}
+        first = pair | {"p": (0.6 * a - 0.8 * b, 6)}
+        other = pair | {"q": (0.6 * a + 0.8 * c, 6)}
+        for rows in ([first, other, pair], [other, pair, first]):
+            links = cluster(rows, recurrent=True)
+            for row in links:
+                self.assertEqual(len(set(row.values())), 2)
+                self.assertEqual(row.get("p", row["a"]), row["a"])
+                self.assertEqual(row.get("q", row["a"]), row["a"])
+        # Repeated evidence for the same guest is independent of that rule.
+        links = cluster([first, pair, first], recurrent=True)
+        self.assertEqual(links[0]["p"], links[2]["p"])
+        self.assertNotIn(links[0]["p"], links[1].values())
+
     def test_strong_local_match_can_reunite_an_isolated_split(self):
         a = (np.array([1.0, 0.0]), 8)
         # A local split after a microphone change. The two local clips

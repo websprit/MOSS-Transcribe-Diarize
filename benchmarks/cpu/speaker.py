@@ -514,6 +514,62 @@ def resolve_duplicate_anchors(
     return assigned
 
 
+def protect_similar_guest(samples, windows, labels, centers, mapping, assigned, similarity):
+    """Check a singleton against a pair known to speak separately.
+
+    In a room with similar voices even different people can easily clear
+    the usual cosine cutoff. Require one reliable local anchor for every
+    recurring person and just one extra. A missing resident, competing
+    claims or a disagreement between local and global matches is ambiguous.
+    """
+    if np.array_equal(labels, assigned):
+        return
+    seen = defaultdict(set)
+    groups = defaultdict(list)
+    for i, (window, track) in enumerate(zip(windows, assigned)):
+        groups[window].append(i)
+        if labels[i] == track:
+            seen[track].add(window)
+    tracks = set(assigned)
+    if len(tracks) < 2 or any(len(seen[t]) < 2 for t in tracks):
+        return
+    pick = None
+    for members in groups.values():
+        if len(members) != len(tracks) + 1:
+            continue
+        core = {assigned[i]: i for i in members if labels[i] == assigned[i]}
+        extra = [i for i in members if labels[i] != assigned[i]]
+        if len(core) != len(tracks) or len(extra) != 1:
+            continue
+        i = extra[0]
+        target = assigned[i]
+        if mapping[labels[i]] != target:
+            continue  # Moved in the previous review, not a folded singleton.
+        guest = centers[labels[i]]
+        local = samples[core[target]]
+        direct, overall = local @ guest, centers[target] @ guest
+        others = tracks - {target}
+        gap = MIN_REASSIGN_LEAD
+        if any(
+            samples[core[t]] @ guest > direct - gap or centers[t] @ guest > overall - gap
+            for t in others
+        ):
+            continue
+        # If even an independently distinct speaker matches the target
+        # better in both comparisons, the singleton merge is unsupported.
+        if any(
+            len(seen[t] & seen[target]) >= 2
+            and local @ samples[core[t]] >= max(direct, similarity) + gap
+            and centers[target] @ centers[t] >= max(overall, similarity) + gap
+            for t in others
+        ):
+            if pick is not None:
+                return  # Never choose between candidates by input order.
+            pick = i
+    if pick is not None:
+        assigned[pick] = labels[pick]
+
+
 def recover_short_speakers(items, anchors, centers, assigned, similarity, min_seconds):
     """Pool repeated short voices without moving established long tracks.
 
@@ -601,9 +657,11 @@ def cluster(features, similarity=0.55, min_seconds=5.0, *, recurrent=False, chun
         mapping = recurrent_assignment(windows, labels, centers)
         durations = np.array([items[i][3] for i in anchors])
         refine_recurring(samples, durations, windows, labels, centers)
-        labels = resolve_duplicate_anchors(
+        assigned = resolve_duplicate_anchors(
             samples, durations, windows, labels, centers, mapping, similarity
         )
+        protect_similar_guest(samples, windows, labels, centers, mapping, assigned, similarity)
+        labels = assigned
     # A singleton already matched to a recurring speaker must not compete
     # as a separate prototype for short turns.
     targets = np.unique(labels)
