@@ -71,5 +71,21 @@ int main() {
     samples.back() = -1.f / 32768;
     tail.inspect(samples.data(), int(samples.size()));
     check(!tail.in_padding(1.82, 2), "suppressed quiet speech");
+    // A large vocabulary prompted a second speaker 25 ms before the last
+    // rounding residue, followed by half a second of zero padding.
+    samples.assign(32000, 0);
+    samples[21000] = 0.25f;
+    samples[24000] = -2.f / 32768;
+    tail.inspect(samples.data(), int(samples.size()));
+    check(tail.in_padding(1.475, 2, true), "missed PCM16 residual in padding");
+    check(!tail.in_padding(1.475, 2), "suppressed first response in quiet audio");
+    check(!tail.in_padding(1.41, 2, true), "extended padding into speech");
+    samples[23999] = 3.f / 32768;
+    tail.inspect(samples.data(), int(samples.size()));
+    check(!tail.in_padding(1.475, 2, true), "suppressed non-residual speech");
+    samples[23999] = 0;
+    samples[30000] = 1.f / 32768;
+    tail.inspect(samples.data(), int(samples.size()));
+    check(!tail.in_padding(1.85, 2, true), "suppressed unpadded low level speech");
     std::cout << "HOTWORDS_OK\n";
 }

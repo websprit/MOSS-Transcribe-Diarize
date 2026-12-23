@@ -17,6 +17,7 @@ from scipy.fft import rfft
 SR = 16_000
 WIN = 299 * 160 + 400
 LONG_MATCH = 0.36
+SHORT_MATCH = 0.15
 
 
 def unit(vector):
@@ -74,32 +75,39 @@ def windows(pcm):
 
 def clean_audio(pcm, by_speaker, label):
     """Drop overlapping speech, with a small guard on other speakers."""
-    own = by_speaker[label]
-    others = [
-        (a - 0.1, b + 0.1)
+    # Use sample indices for the guard and the minimum clip length. A
+    # repeated timestamp must not add the same speech twice or make a short
+    # voice qualify as a long anchor.
+    own = []
+    for a, b in sorted(by_speaker[label]):
+        start, end = round(a * SR), round(b * SR)
+        if own and start < own[-1][1]:
+            own[-1] = own[-1][0], max(own[-1][1], end)
+        else:
+            own.append((start, end))
+    others = sorted(
+        (round(a * SR) - SR // 10, round(b * SR) + SR // 10)
         for k, spans in by_speaker.items()
         if k != label
         for a, b in spans
-    ]
+    )
     pieces = []
-    for start, end in sorted(own):
-        spans = [(start, end)]
+    # Sample across the entire window. windows() still selects at most
+    # three clips per voice, independent of the duration of the recording.
+    for start, end in own:
         for left, right in others:
-            trimmed = []
-            for a, b in spans:
-                if a < left:
-                    trimmed.append((a, min(left, b)))
-                if right < b:
-                    trimmed.append((max(a, right), b))
-            spans = trimmed
-        pieces.extend(
-            pcm[round(a * SR) : round(b * SR)] for a, b in spans if b - a >= 0.25
-        )
-        if sum(map(len, pieces)) >= 4 * WIN:
-            break
+            if left >= end:
+                break
+            if left >= start + SR // 4:
+                pieces.append(pcm[start:left])
+            start = max(start, right)
+            if start >= end:
+                break
+        if end >= start + SR // 4:
+            pieces.append(pcm[start:end])
     if sum(map(len, pieces)) < SR // 2:
-        a, b = max(own, key=lambda s: s[1] - s[0])
-        return pcm[round(a * SR) : round(b * SR)]
+        a, b = max(reversed(own), key=lambda s: s[1] - s[0])
+        return pcm[a:b]
     return np.concatenate(pieces)
 
 
@@ -208,7 +216,9 @@ class CamPlus:
         else:
             result = self.extract_windows(wav_path, chunks, workers)
         if mode in ("offline", "recurrent"):
-            return cluster(result, similarity, min_seconds, recurrent=mode == "recurrent")
+            return cluster(
+                result, similarity, min_seconds, recurrent=mode == "recurrent", chunks=chunks
+            )
         if mode != "online":
             raise ValueError("Unknown speaker linking mode")
         tracker = Tracker()
@@ -264,7 +274,7 @@ class Tracker:
                 continue
             scores = [float(v @ center) for center in self.centers]
             best = int(np.argmax(scores))
-            threshold = 0.2 if initial else (0.15 if seconds < 4 else LONG_MATCH)
+            threshold = 0.2 if initial else (SHORT_MATCH if seconds < 4 else LONG_MATCH)
             matched[k] = best if scores[best] >= threshold else self.add(v, seconds)
         return {k: f"S{i + 1:02d}" for k, i in matched.items()}
 
@@ -292,14 +302,110 @@ def recurrent_assignment(windows, labels, centers):
     return mapping
 
 
-def cluster(features, similarity=0.55, min_seconds=5.0, *, recurrent=False):
+def separate_recurring(tree, windows, cutoff):
+    """Discount a merge in proportion to repeated local separation.
+
+    A single local split can be a model error. Exempt that observation,
+    then weight similarity by the fraction of remaining windows that
+    support just one track. A few noisy splits in a long track should
+    not outweigh consistent acoustic agreement. Each window votes once.
+    """
+    conflict = False
+    seen = {i: {window} for i, window in enumerate(windows)}
+    for i, row in enumerate(tree):
+        if row[2] > cutoff:
+            break  # average linkage emits merges in distance order
+        left, right = seen.pop(int(row[0])), seen.pop(int(row[1]))
+        shared = len(left & right)
+        union = left | right
+        if shared > 1 and (
+            (1 - row[2]) * (len(union) - shared) < (1 - cutoff) * (len(union) - 1)
+        ):
+            row[2] = 2.0  # maximum cosine distance
+            conflict = True
+        seen[len(windows) + i] = union
+    return conflict
+
+
+def link_anchors(samples, windows, similarity):
+    from scipy.cluster.hierarchy import fcluster, linkage
+    from scipy.spatial.distance import pdist
+
+    cutoff = 1.0 - similarity
+    distances = pdist(samples, metric="cosine")
+    tree = linkage(distances, method="average")
+    if separate_recurring(tree, windows, cutoff):
+        # Simply cutting an ambiguous tree can strand fragments from its
+        # earlier merges. Rebuild once without positive similarity between
+        # local labels in a single window. Windows are in time order.
+        offset = 0
+        for i, window in enumerate(windows):
+            for j in range(i + 1, len(windows)):
+                if windows[j] != window:
+                    break
+                pos = offset + j - i - 1
+                distances[pos] = max(1.0, distances[pos])
+            offset += len(windows) - i - 1
+        tree = linkage(distances, method="average")
+        separate_recurring(tree, windows, cutoff)
+    return fcluster(tree, cutoff, criterion="distance") - 1
+
+
+def refine_recurring(samples, durations, windows, labels, centers):
+    """Revisit borderline assignments using only independently recurring voices.
+
+    Reserve the closest anchor of each track. Guest speakers and fragments
+    from a single window neither move nor vote in this step. Short turns
+    are assigned only after the centers are final.
+    """
+    seen = [set() for _ in centers]
+    for window, label in zip(windows, labels):
+        seen[label].add(window)
+    stable = np.array([i for i, group in enumerate(seen) if len(group) > 1])
+    if len(stable) < 2:
+        return
+    eligible = np.isin(labels, stable)
+    movable = eligible.copy()
+    for i in stable:
+        members = np.flatnonzero(labels == i)
+        closest = (samples[members] @ centers[i]).argmax()
+        movable[members[closest]] = False
+    if not movable.any():
+        return
+    weighted = samples[eligible] * np.minimum(10.0, durations[eligible, None])
+    for _ in range(8):
+        scores = samples[movable] @ centers[stable].T
+        new = stable[scores.argmax(axis=1)]
+        if np.array_equal(labels[movable], new):
+            break
+        labels[movable] = new
+        centers[stable] = 0
+        np.add.at(centers, labels[eligible], weighted)
+        centers[stable] /= np.maximum(
+            np.linalg.norm(centers[stable], axis=1, keepdims=True), 1e-9
+        )
+
+
+def overlapping_anchors(segments, local, anchors):
+    """Tracks already speaking for most of an isolated short response."""
+    own = [s for s in segments if s["speaker"] == local]
+    if len(own) != 1:
+        return set()
+    a, b = own[0]["start"], own[0]["end"]
+    return {
+        anchors[s["speaker"]]
+        for s in segments
+        if s["speaker"] in anchors
+        and 2 * (min(b, s["end"]) - max(a, s["start"])) > b - a
+    }
+
+
+def cluster(features, similarity=0.55, min_seconds=5.0, *, recurrent=False, chunks=None):
     """Link stable local speakers first, then assign short turns to a centroid.
 
     Average linkage operates on local speakers, not frames or all segments.
     For too few stable local speakers, keep greedy linking as a fallback.
     """
-    from scipy.cluster.hierarchy import fcluster, linkage
-
     items = [
         (idx, label, x, seconds)
         for idx, chunk in enumerate(features)
@@ -311,17 +417,40 @@ def cluster(features, similarity=0.55, min_seconds=5.0, *, recurrent=False):
         return [tracker.match(chunk) for chunk in features]
     x = np.stack([item[2] for item in items])
     samples = x[anchors]
-    tree = linkage(samples, method="average", metric="cosine")
-    labels = fcluster(tree, 1.0 - similarity, criterion="distance") - 1
+    windows = [items[i][0] for i in anchors]
+    labels = link_anchors(samples, windows, similarity)
     centers = np.zeros((int(labels.max()) + 1, x.shape[1]))
     for i, label in zip(anchors, labels):
         centers[label] += x[i] * min(10.0, items[i][3])
     centers /= np.maximum(np.linalg.norm(centers, axis=1)[:, None], 1e-9)
-    assigned = (x @ centers.T).argmax(axis=1)
-    assigned[anchors] = labels
     if recurrent:
-        mapping = recurrent_assignment([items[i][0] for i in anchors], labels, centers)
-        assigned = mapping[assigned]
+        mapping = recurrent_assignment(windows, labels, centers)
+        durations = np.array([items[i][3] for i in anchors])
+        refine_recurring(samples, durations, windows, labels, centers)
+        labels = mapping[labels]
+    # A singleton already matched to a recurring speaker must not compete
+    # as a separate prototype for short turns.
+    targets = np.unique(labels)
+    scores = x @ centers[targets].T
+    assigned = targets[scores.argmax(axis=1)]
+    assigned[anchors] = labels
+    if chunks is not None:
+        by_window = defaultdict(dict)
+        for i in anchors:
+            window, local = items[i][:2]
+            by_window[window][local] = assigned[i]
+        for i, (window, local, _, duration) in enumerate(items):
+            if duration >= min_seconds or scores[i].max() >= SHORT_MATCH:
+                continue
+            # Weak short clips can be dominated by another simultaneous
+            # speaker. Keep the acoustic match if there is no alternative.
+            busy = overlapping_anchors(
+                chunks[window]["segments"], local, by_window[window]
+            )
+            if assigned[i] in busy:
+                choices = [j for j, k in enumerate(targets) if k not in busy and scores[i, j] > 0]
+                if choices:
+                    assigned[i] = targets[max(choices, key=lambda j: scores[i, j])]
     ids = {}
     result = [{} for _ in features]
     for (idx, local, _, _), gid in zip(items, assigned):

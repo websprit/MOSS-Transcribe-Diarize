@@ -1578,6 +1578,101 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
         self.assertEqual(links[1], {})
         self.assertEqual(cluster([{}]), [{}])
 
+    def test_repeated_local_separation_survives_average_linkage(self):
+        # Two similar voices exceed the normal 0.55 similarity threshold.
+        # Labels change between windows. Callers provide no speaker count.
+        a, b = np.array([[1.0, 0.0], [0.6, 0.8]])
+        for count in (2, 3, 30):
+            features = [
+                {"A": (b if k % 2 else a, 6), "B": (a if k % 2 else b, 7)}
+                for k in range(count)
+            ]
+            for recurrent in (True, False):
+                link = cluster(features, recurrent=recurrent)
+                self.assertNotEqual(link[0]["A"], link[0]["B"])
+                for k, row in enumerate(link):
+                    self.assertEqual(row["A"], link[0]["AB"[k % 2]])
+                    self.assertEqual(row["B"], link[0]["BA"[k % 2]])
+
+    def test_single_local_split_can_rejoin_the_same_voice(self):
+        a = np.array([1.0, 0.0])
+        features = [
+            {"a": (a, 6), "b": (a, 7), "c": (a, 5)},
+            {"d": (a, 6)}, {"e": (a, 7)},
+        ]
+        link = cluster(features, recurrent=True)
+        self.assertEqual(len({sid for row in link for sid in row.values()}), 1)
+
+    def test_rebuild_ambiguous_tree_without_stranding_early_turns(self):
+        # In the last two windows A and B are unusually similar. Merely
+        # vetoing the final merge strands both first-window observations.
+        def view(degrees):
+            angle = np.deg2rad(degrees)
+            return np.array([np.cos(angle), np.sin(angle)]), 7
+
+        features = [
+            {"a": view(a), "b": view(b)}
+            for a, b in [(-15, 85), (20, 50), (10, 35)]
+        ]
+        for recurrent in (False, True):
+            link = cluster(features, recurrent=recurrent)
+            self.assertNotEqual(link[0]["a"], link[0]["b"])
+            self.assertEqual(link, [link[0]] * 3)
+
+    def test_two_occasional_splits_do_not_fragment_a_long_track(self):
+        # The same voice changes microphone. Two windows alone have
+        # labels for both timbres, with strong agreement elsewhere.
+        a = (np.array([1.0, 0.0]), 8)
+        b = (np.array([0.8, 0.6]), 9)
+        features = [{"a": a}] * 5 + [{"a": a, "b": b}] * 2 + [{"b": b}] * 5
+        linked = cluster(features, recurrent=True)
+        self.assertEqual(len({x for row in linked for x in row.values()}), 1)
+
+    def test_uncertain_short_overlap_does_not_duplicate_the_active_speaker(self):
+        a, b, noise = np.eye(3)
+        reply = 0.12 * a + 0.10 * b + np.sqrt(1 - 0.12**2 - 0.10**2) * noise
+        features = [{"a": (a, 7), "b": (b, 8), "short": (reply, 0.4)}]
+        turns = [
+            {"speaker": "a", "start": 0.0, "end": 8.0},
+            {"speaker": "short", "start": 7.7, "end": 8.1},
+            {"speaker": "b", "start": 9.0, "end": 17.0},
+        ]
+
+        def match():
+            return cluster(features, recurrent=True, chunks=[{"segments": turns}])[0]
+
+        ids = match()
+        self.assertEqual(ids["short"], ids["b"])
+        turns[2]["start"] = 7.65
+        ids = match()
+        self.assertEqual(ids["short"], ids["a"])
+        turns[2]["start"] = 9.0
+        features[0]["short"] = (a, 0.4)
+        ids = match()
+        self.assertEqual(ids["short"], ids["a"])
+
+    def test_refinement_preserves_prototypes_and_does_not_recruit_a_guest(self):
+        from speaker import refine_recurring
+
+        a, b = np.eye(2)
+        shifted = np.array([0.28, 0.96])
+        samples = np.stack([a, b, a, b, shifted, shifted])
+        labels = np.array([0, 1, 0, 1, 0, 2])
+        centers = np.stack([a, b, shifted])
+        refine_recurring(
+            samples, np.full(6, 7.0), [0, 0, 1, 1, 2, 3], labels, centers
+        )
+        self.assertEqual(labels.tolist(), [0, 1, 0, 1, 1, 2])
+        np.testing.assert_allclose(centers[2], shifted)
+        np.testing.assert_allclose(np.linalg.norm(centers, axis=1), 1)
+
+    def test_select_speech_across_the_window_without_duplicating_overlap(self):
+        pcm = np.arange(23 * SR)
+        spans = {"a": [(19, 23), (0, 13), (0, 13), (12, 15)]}
+        clean = clean_audio(pcm, spans, "a")
+        np.testing.assert_array_equal(clean, np.r_[pcm[:15 * SR], pcm[19 * SR:]])
+        self.assertEqual(len(list(windows(clean))), 3)
+
     def test_recurrent_linking_needs_independent_windows_and_preserves_guests(self):
         from speaker import recurrent_assignment
 

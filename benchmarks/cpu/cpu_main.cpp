@@ -110,7 +110,7 @@ struct Chunk {
         bool first = true;
         size_t suppressed = 0;
         for (const auto &seg : segments) {
-            if (hints.in_padding(seg.start, samples / 16000.)) {
+            if (hints.in_padding(seg.start, samples / 16000., !first)) {
                 ++suppressed;
                 continue;
             }
