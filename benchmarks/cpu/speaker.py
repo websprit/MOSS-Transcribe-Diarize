@@ -266,6 +266,7 @@ class CamPlus:
                 return self.encode_speech(pcm)
 
             recover_mixed_turn(result, chunks, links, encode_turn, similarity, min_seconds)
+            recover_known_turns(result, chunks, links, encode_turn, similarity, min_seconds)
             return links
         if mode != "online":
             raise ValueError("Unknown speaker linking mode")
@@ -910,6 +911,90 @@ def recover_mixed_turn(features, chunks, links, encode, similarity, min_seconds)
         w, local, v, pos = match
         count = len({name for row in links for name in row.values()})
         links[w][local] = links[v][pos] = f"S{count + 1:02d}"
+
+
+def recover_known_turns(features, chunks, links, encode, similarity, min_seconds):
+    """Check if a known speaker's short reply and a mislabeled sentence match.
+
+    Two other windows must independently confirm both voices. Keep the
+    original identities, never let a corrected turn vote for another, and
+    discard partial results if we cannot check every candidate.
+    """
+    if len(chunks) < 3 or sum(map(len, features)) > MAX_SHORT_CANDIDATES:
+        return
+    groups = defaultdict(dict)
+    anchors = []
+    for w, row in enumerate(features):
+        if len(links[w]) != len(row):
+            return  # A newly recovered guest already has a turn override.
+        for k, (x, seconds) in row.items():
+            if seconds >= min_seconds:
+                track = links[w][k]
+                anchors.append((track, x))
+                group = groups[track]
+                # Several labels of the same person cannot corroborate a pair.
+                group[w] = None if w in group else x
+    if len(groups) < 2:
+        return
+
+    pending = {}
+    checks = 0
+    for w, row in enumerate(features):
+        ids = links[w]
+        if len(set(ids.values())) != len(row):
+            continue
+        replies = [
+            (ids[k], x)
+            for k, (x, d) in row.items()
+            if PRIMARY_SECONDS <= d < min_seconds
+        ]
+        if not replies:
+            continue
+        found = []
+        for k, pos, a, b in isolated_turns(chunks[w]):
+            if b - a < WIN or k not in row:
+                continue
+            parent, seconds = row[k]
+            if round(seconds * SR) - (b - a) < min_seconds * SR:
+                continue
+            support = []
+            for track, reply in replies:
+                pairs = []
+                for v, other in groups.get(track, {}).items():
+                    own = groups[ids[k]].get(v)
+                    if v == w or own is None or other is None:
+                        continue
+                    if parent @ own >= similarity and reply @ other >= similarity:
+                        pairs.append((own, other))
+                if len(pairs) >= 2:
+                    support.append((track, reply, pairs))
+            if not support:
+                continue
+            checks += 1
+            if checks > MAX_TURN_CHECKS:
+                return
+            phrase = encode(w, a, b)
+            if phrase @ parent >= LONG_MATCH:
+                continue
+            for track, reply, pairs in support:
+                if phrase @ reply < similarity:
+                    continue
+                if any(
+                    ids[label] != track and phrase @ x >= similarity
+                    for label, (x, _) in row.items()
+                ):
+                    continue
+                if any(t != track and phrase @ x >= similarity for t, x in anchors):
+                    continue
+                if sum(
+                    phrase @ y >= max(similarity, phrase @ x + TURN_LEAD)
+                    for x, y in pairs
+                ) >= 2:
+                    found.append((pos, track))
+        if len(found) == 1:
+            pending[w] = found[0]
+    for w, (pos, track) in pending.items():
+        links[w][pos] = track
 
 
 def overlapping_anchors(segments, local, anchors):

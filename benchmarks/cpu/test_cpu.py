@@ -2183,6 +2183,91 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
             self.assertEqual(ids[3], ids[5])
             self.assertEqual(ids[1] != ids[3], contradictory)
 
+    def test_isolated_turn_returns_to_a_known_short_speaker(self):
+        a, b = np.eye(2)
+
+        class Fake(CamPlus):
+            def __init__(self):
+                pass
+
+            def encode(self, pcm):
+                return b if pcm[0] else a
+
+        def turn(who, start, end):
+            return {"speaker": who, "start": start, "end": end, "text": str(start)}
+
+        # Both speakers have long independent samples outside the mixed
+        # window. In the middle, B's second turn has been attached to A.
+        chunks = [
+            [turn("a", 0, 8), turn("b", 9, 17)],
+            [turn("x", 0, 8), turn("y", 9, 12), turn("x", 13, 17)],
+            [turn("c", 0, 8), turn("d", 9, 17)],
+        ]
+        chunks = [
+            {"offset": i * 18, "duration": 18, "segments": segs}
+            for i, segs in enumerate(chunks)
+        ]
+        prepared = {
+            0: {"a": (a, 8), "b": (b, 8)},
+            18: {"x": (a, 12), "y": (b, 3)},
+            36: {"c": (b, 8), "d": (a, 8)},
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "meeting.wav"
+            pcm = np.zeros(54 * SR, dtype="<i2")
+            pcm[31 * SR : 35 * SR] = 1
+            with wave.open(str(path), "wb") as out:
+                out.setparams((1, 2, SR, 0, "NONE", ""))
+                out.writeframes(pcm.tobytes())
+            links = Fake().link(path, chunks, prepared=prepared)
+            turns, flags = merge(chunks, links)
+            self.assertEqual(flags["unmatched_segments"], 0)
+            self.assertEqual([s["local_speaker"] for s in turns], list("abxyxcd"))
+            self.assertEqual([s["start"] for s in turns], [0, 9, 18, 27, 31, 36, 45])
+            self.assertEqual(
+                [s["speaker"] for s in turns],
+                [links[0][s] for s in "ababbba"],
+            )
+            for seq in (chunks[:2], chunks[::-1], chunks[1:] + chunks[:1]):
+                result = Fake().link(path, seq, prepared=prepared)
+                local = result[seq.index(chunks[1])]
+                self.assertEqual(local.get(2), local["y"] if len(seq) == 3 else None)
+
+    def test_known_turn_requires_unambiguous_independent_support(self):
+        from speaker import MAX_TURN_CHECKS, recover_known_turns
+
+        a, b, c = np.eye(3)
+        full = {"a": (a, 8), "b": (b, 8)}
+        short = {"a": (a, 16), "b": (b, 3)}
+        one = {"speaker": "a", "start": 1, "end": 5}
+        two = {"speaker": "a", "start": 6, "end": 10}
+
+        def review(rows, segments, phrase=b, budget=1):
+            links = [{k: k for k in row} for row in rows]
+            chunks = [{"duration": 12, "segments": segments}] * len(rows)
+            calls = []
+
+            def encode(w, start, end):
+                calls.append((w, start, end))
+                return phrase
+
+            recover_known_turns(rows, chunks, links, encode, 0.55, 5)
+            self.assertLessEqual(len(calls), budget)
+            return [row[i] for row in links for i in row if isinstance(i, int)]
+
+        rows = [short, full, full]
+        self.assertEqual(review(rows, [one]), ["b"])
+        self.assertFalse(review(rows, [one, two], budget=2))
+        interjection = {"speaker": "b", "start": 5.05, "end": 6}
+        self.assertFalse(review(rows, [one, interjection], budget=0))
+        self.assertFalse(review(rows, [one], 0.4 * a + np.sqrt(0.84) * b))
+        self.assertFalse(review([short, full, {"a": (a, 8)}], [one], budget=0))
+        self.assertFalse(review([short, full, {"a": (a, 8), "b": (c, 8)}], [one], budget=0))
+        self.assertFalse(review([short, full, {**full, "c": (b, 8)}], [one]))
+        self.assertFalse(review([{**short, "c": (b, 3)}, full, full], [one]))
+        self.assertFalse(review([full] * 2 + [short] * (MAX_TURN_CHECKS + 1),
+                                [one], budget=MAX_TURN_CHECKS))
+
     def test_isolated_reply_recovers_one_turn_inside_a_mixed_label(self):
         a, b = np.eye(2)
         guest = 0.45 * a + np.sqrt(1 - 0.45**2) * b
