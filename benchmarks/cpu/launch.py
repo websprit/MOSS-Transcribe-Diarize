@@ -122,7 +122,7 @@ def main(argv):
   choose-meeting reference.TextGrid sweep-directory [sweep-directory ...] [--require-identical]
 
 Defaults: 2 workers x 4 threads x 4 slots, {DEFAULT_CHUNK_SECONDS}s windows, Q8/Q4 + CPU_REPACK,
-F16 KV and offline CAM++ (8 workers x 1 thread). Use --plain to disable packing or --amx to try AMX.
+F16 KV and recurrent CAM++ linking (8 workers x 1 thread). Use --plain to disable packing or --amx to try AMX.
 Use --amx-encoder int8 --amx-prefill bf16 to target only the two large matrix stages.
 Use --int8-encoder to test W7A8 projections with the supplied mixed model.
 Use --head-attn to test attention with one packed buffer per active head.
@@ -137,7 +137,7 @@ Use --format-draft time with --paired-gqa --vnni-decode --static-kv to verify fo
 Use --amx-prefill-attn for causal prompt attention with F16 K/V.
 Use --schedule activity to assign busier windows first without skipping audio.
 Use --schedule balanced to account for short final windows with two workers (default for xeon-8-draft).
-Use --link recurrent to compare isolated speaker clusters to recurring voices.
+The default --link recurrent checks isolated clusters against recurring voices. Use --link offline to skip that step.
 MOSS_ISA=auto|avx2|avx512|amx chooses the executable. No external requests.""")
         return
     action, *args = argv

@@ -14,7 +14,10 @@ from pathlib import Path
 
 from host import choose_cores, core_groups, describe, measured
 from review import token_digest
-from run import SCHEDULES, add_chunk_arg, add_hotwords_arg, add_tile_args, check_tile_args, draft_flags
+from run import (
+    SCHEDULES, add_chunk_arg, add_hotwords_arg, add_tile_args, check_tile_args,
+    draft_flags, resolve_link,
+)
 
 
 def parse_config(text):
@@ -210,7 +213,10 @@ def main():
     )
     p.add_argument("--max-new", type=int, help="Generated token limit per window")
     p.add_argument("--cam", type=Path)
-    p.add_argument("--link", choices=("offline", "recurrent"), default="offline")
+    p.add_argument(
+        "--link", choices=("offline", "recurrent"),
+        help="Speaker linking mode (default with --cam: recurrent)",
+    )
     p.add_argument("--cam-threads", type=int, default=2)
     p.add_argument("--cam-workers", type=int, default=1)
     p.add_argument(
@@ -243,8 +249,7 @@ def main():
         p.error("Provide unique configurations and a positive repeat count")
     if args.textgrid and not args.cam:
         p.error("Use --cam for meeting-level cpCER")
-    if args.link == "recurrent" and not args.cam:
-        p.error("Recurrent speaker linking requires --cam")
+    resolve_link(p, args)
     if min(args.cam_workers, args.cam_threads) < 1:
         p.error("Use positive counts for speaker embedding workers and threads")
     if not math.isfinite(args.target_min) or args.target_min <= 0:

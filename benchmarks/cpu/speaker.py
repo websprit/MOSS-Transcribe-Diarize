@@ -196,7 +196,7 @@ class CamPlus:
         self,
         wav_path,
         chunks,
-        mode="online",
+        mode="recurrent",
         similarity=0.55,
         min_seconds=5.0,
         workers=1,

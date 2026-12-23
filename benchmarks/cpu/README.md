@@ -68,7 +68,7 @@ python "$BENCH/choose_meeting.py" "$WORK/raw/S01.TextGrid" "$WORK/hour/int8-int8
 | `xeon-8-fast` | 16 | BF16 | 1,024 行 | INT8 |
 | `xeon-8-f16` | 8 | INT8 | 512 行 | F16 |
 
-`xeon-8-draft` 和 `xeon-8-meeting` 同时打开 `--link recurrent` 和 `--static-kv`，每组最多 120 窗，推荐使用 32 GiB 级别的实例。另两种预设保留原有 `--link offline` 行为，可加 `--link recurrent` 做声纹复核。预设使用相同的混合量化权重，支持覆盖 `--link`、`--chunk-sec`、`--prefill` 和 `--schedule`。自定义投影或线程布局时使用显式开关。默认不启用预设。
+所有 Xeon 预设都默认用 `--link recurrent` 复核跨窗声纹。可显式指定 `--link offline` 对照基础聚类的结果。`xeon-8-draft` 和 `xeon-8-meeting` 还打开 `--static-kv`，每组最多 120 窗，推荐使用 32 GiB 级别的实例。预设使用相同的混合量化权重，支持覆盖 `--link`、`--chunk-sec`、`--prefill` 和 `--schedule`。自定义投影或线程布局时使用显式开关。默认不启用预设。
 
 `xeon-8-draft` 会在两个识别进程中的一个先结束时，提前提取它所负责的各窗声纹。仅在 CAM++ 使用不少于两个单线程任务时启用。提取过程最多占用该进程释放的线程数，且不超过声纹任务数的一半。等所有窗口结束后，程序按原始时间顺序做一次全场匹配。输出的 `profile.early_voice_windows` 记录提前处理的窗口数，`link_and_merge_s` 只计最后一个识别进程结束后的剩余耗时。整场墙钟覆盖全部步骤。
 
@@ -221,13 +221,14 @@ CPU 转写默认每 120 秒生成一次。连续一小时共 30 窗，尾段不�
 ```bash
 python "$BENCH/run.py" meeting.wav --cli "$CLI" --model "$MODEL" \
   --workers 2 --threads 4 --slots 4 --kv f16 --repack \
-  --cam "$CAM" --link offline --cam-workers 8 --cam-threads 1 --logs "$WORK/logs" --out "$WORK/meeting.json"
+  --cam "$CAM" --cam-workers 8 --cam-threads 1 --logs "$WORK/logs" --out "$WORK/meeting.json"
 ```
 
 - 文件中有 `profile`、每次 CLI 执行的 `runs`、逐窗口 `windows`、带绝对时间戳的 `segments`。输出文件存在时停止，便于留存对照。逐窗片段从 0 开始编号。 `speaker` 为合并后的说话人，`local_speaker` 保留原标签。发言人编号不代表实名。
 - `--workers` 创建多个独立 CLI 进程，`--threads` 指每个进程的 ggml 线程数，`--slots` 指每个进程并行解码的片段数。解码槽共享权重，不单独拥有一组 CPU 线程。脚本会清除继承的 `MTD_*` 环境变量，显式选择 CPU 和参数。槽位不符、缺段、缺少结束标记或超出生成预算时会返回失败。
 - `--group-chunks` 默认 30。一个进程一次最多读入这么多窗口，再依次处理它负责的其余窗口组。降低它可以减少 PCM 峰值，但会增加模型加载次数。跨组使用同一录音的声纹。当前按时间均分任务，各进程结束后集中合并。
 - `--max-new` 是每片段的生成上限，默认 120 秒对应 2,880 个词元。指定 60 秒时为 1,440。多槽最多 3072。密集语音触顶时先缩短窗口或增加预算，禁止把截断输出当加速结果。`--prefill` 默认 512，`--bwin` 是编码器一次合并的 30 秒窗口数，默认 1。
+- 指定 `--cam` 时，`run.py` 和 `sweep.py` 默认使用 `--link recurrent`，与会议预设一致。省略 `--cam` 时只保留窗内编号。
 - `--link offline` 对同一窗口内同一说话人的干净发言提取 CAM++ 特征，在全场按余弦距离做平均连接层次聚类。默认以至少 5 秒的发言建簇，相似度阈值 0.55，短发言分配给最近的中心。孤立短应答与所有中心的相似度都低于 0.15 时，若最相似者已在该应答的大半时间里发言，优先考虑有正相似度且没有这类时间冲突的候选人。有效样本太少时回退到顺序匹配。`run.py --link online` 可用作逐窗贪心匹配对照。`--cam` 接受输入 `x [N,T,80]` 或 `fbank [1,1,300,80]`、输出 192 维的 CAM++ ONNX。
 - `offline` 和 `recurrent` 从整窗净语音中最多选三段，同一局部编号的重叠时间只计一次。检查待合并的两组长发言，统计各自覆盖的不同窗口。允许一次局部误拆。剩余窗口中，按两组仅出现其一的窗口占比折算平均相似度。同窗分开的证据足以使相似度低于原阈值时，去掉同窗不同编号间的正相似度，重算一次聚类。仍有冲突时保留两组。这样既能区分反复同窗的相似声音，也能容忍长会议中偶发的误拆。
 - `--link recurrent` 还会复核只在一窗有长发言的簇。只有与反复出现的声纹中心的余弦相似度达到 0.36，才沿用最相近者的编号。对跨窗出现的每组声纹，保留最接近中心的一条长发言，迭代复核其余归属，稳定后停止，最多八轮。单窗簇不参与重算中心。算法不需要人数。验收时建议同时检查 `hyp_speakers`、`mutual_best_speakers`、`min_speaker_recall_pct` 以及按人拼接的错误率。总人数相同也可能存在误合并，特别是在重叠发言和短暂来宾较多的录音中。

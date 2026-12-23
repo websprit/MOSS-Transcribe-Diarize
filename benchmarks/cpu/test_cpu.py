@@ -298,6 +298,33 @@ esac
             ids.write_text("moss-cpu:8vcpu\n")
             self.assertNotEqual(check(config).returncode, 0)
 
+    def test_cam_defaults_to_recurrent_linking_without_a_speaker_count(self):
+        import run
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = ["run.py", "input.wav", "--cli", "cli", "--model", "model", "--out"]
+            for i, (flags, expected) in enumerate([
+                ([], None),
+                (["--cam", "cam.onnx"], "recurrent"),
+                (["--cam", "cam.onnx", "--link", "offline"], "offline"),
+                (["--cam", "cam.onnx", "--link", "online"], "online"),
+            ]):
+                argv = [*base, str(Path(tmp) / f"result-{i}.json"), *flags]
+                with (
+                    patch.object(sys, "argv", argv),
+                    patch.object(sys, "stdout", io.StringIO()),
+                    patch.object(run, "transcribe", return_value={"profile": {}}) as transcribe,
+                ):
+                    run.main()
+                self.assertEqual(transcribe.call_args.args[0].link, expected)
+            with (
+                patch.object(sys, "argv", [*base, "out.json", "--link", "recurrent"]),
+                patch.object(sys, "stderr", io.StringIO()) as errors,
+                self.assertRaises(SystemExit),
+            ):
+                run.main()
+            self.assertIn("requires --cam", errors.getvalue())
+
     def test_window_default_budget_and_partial_tail(self):
         import run
 
@@ -386,8 +413,13 @@ esac
     def test_sweep_forwards_default_and_explicit_window(self):
         import sweep
 
-        cases = (([], "120"), (["--chunk-sec", "60", "--hotwords-file", "terms.txt"], "60"))
-        for flags, seconds in cases:
+        cases = (
+            ([], "120", None),
+            (["--chunk-sec", "60", "--hotwords-file", "terms.txt"], "60", None),
+            (["--cam", "cam.onnx"], "120", "recurrent"),
+            (["--cam", "cam.onnx", "--link", "offline"], "120", "offline"),
+        )
+        for flags, seconds, mode in cases:
             argv = [
                 "sweep.py", "input.wav", "--cli", "cli", "--model", "model",
                 "--out", "output", "--config", "2x4x4", "--dry-run", *flags,
@@ -400,8 +432,11 @@ esac
                 sweep.main()
             cmd = json.loads(out.getvalue())["commands"]["2x4x4"]
             self.assertEqual(cmd[cmd.index("--chunk-sec") + 1], seconds)
-            self.assertEqual("--hotwords-file" in cmd, bool(flags))
-            if flags:
+            self.assertEqual("--link" in cmd, mode is not None)
+            if mode:
+                self.assertEqual(cmd[cmd.index("--link") + 1], mode)
+            self.assertEqual("--hotwords-file" in cmd, "--hotwords-file" in flags)
+            if "--hotwords-file" in flags:
                 self.assertEqual(cmd[cmd.index("--hotwords-file") + 1], "terms.txt")
 
     def test_xeon_presets_match_explicit_commands(self):
@@ -468,7 +503,7 @@ esac
         override = parse("--preset", "xeon-8-meeting", "--link", "offline", "--group-chunks", "15")
         self.assertEqual((override["link"], override["group_chunks"]), ("offline", 15))
         normal = parse()
-        self.assertEqual((normal["link"], normal["group_chunks"]), ("offline", 30))
+        self.assertEqual((normal["link"], normal["group_chunks"]), ("recurrent", 30))
         self.assertEqual(
             (normal["chunk_sec"], normal["prefill"], normal["schedule"], normal["vnni_gqa"]),
             (120, 512, "contiguous", False),

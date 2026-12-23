@@ -33,6 +33,14 @@ def add_chunk_arg(parser, *, extended=False):
     )
 
 
+def resolve_link(parser, args):
+    """Enable meeting-wide reassignment by default when CAM++ is present."""
+    if args.link == "recurrent" and not args.cam:
+        parser.error("Recurrent speaker linking requires --cam")
+    if args.link is None and args.cam:
+        args.link = "recurrent"
+
+
 def add_hotwords_arg(parser):
     parser.add_argument(
         "--hotwords-file", type=Path,
@@ -948,7 +956,10 @@ def main():
         default=1,
         help="Extract speaker features from this many windows at once",
     )
-    parser.add_argument("--link", choices=("online", "offline", "recurrent"), default="offline")
+    parser.add_argument(
+        "--link", choices=("online", "offline", "recurrent"),
+        help="Speaker linking mode (default with --cam: recurrent)",
+    )
     parser.add_argument(
         "--similarity", type=float, default=0.55, help="Offline linkage threshold"
     )
@@ -960,8 +971,7 @@ def main():
     )
     args = parser.parse_args()
     check_tile_args(parser, args)
-    if args.link == "recurrent" and not args.cam:
-        parser.error("Recurrent speaker linking requires --cam")
+    resolve_link(parser, args)
     if not 0 < args.similarity < 1 or not 0 < args.min_seconds <= args.chunk_sec:
         parser.error("Invalid offline speaker linking thresholds")
     args.max_new = args.max_new or default_max_new(args.chunk_sec)

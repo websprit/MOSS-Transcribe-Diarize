@@ -289,7 +289,10 @@ def main(bundle=None):
         "--no-reference", action="store_true",
         help="Skip automatic .TextGrid discovery and scoring, even for a matching file.",
     )
-    parser.add_argument("--link", choices=("offline", "recurrent"))
+    parser.add_argument(
+        "--link", choices=("offline", "recurrent"), default="recurrent",
+        help="Meeting speaker linking mode (default: %(default)s)",
+    )
     add_chunk_arg(parser)
     add_hotwords_arg(parser)
     parser.add_argument("--group-chunks", type=positive)
@@ -332,7 +335,6 @@ def main(bundle=None):
     if args.no_pin and args.spread_smt:
         parser.error("--spread-smt requires CPU pinning")
     args.target_min = args.target_min or (3.5 if draft else 15)
-    args.link = args.link or ("recurrent" if meeting else "offline")
     args.group_chunks = args.group_chunks or (120 if meeting else 30)
     if args.preset:
         if args.mode or args.config or args.head_attn or args.kv != "f16":
