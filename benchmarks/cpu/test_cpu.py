@@ -2088,6 +2088,101 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
         self.assertEqual(flags["unmatched_segments"], 1)
         self.assertEqual(turns[0]["speaker"], "C0000-a")
 
+    def test_recheck_single_crop_after_an_unambiguous_return(self):
+        # Two voices return with the opposite local labels. For one of
+        # them the middle three seconds alone are below the cluster cut.
+        a, b, resident = np.eye(3)
+        other = 0.48 * a + np.sqrt(1 - 0.48**2) * b
+        first = {"a": (a, 5.5), "b": (resident, 7)}
+        second = {"a": (resident, 7), "b": (other, 5.5)}
+        prepared = {0: first, 15: second}
+        chunks = []
+        for off, guest, host in [(0, "a", "b"), (15, "b", "a")]:
+            chunks.append(
+                {
+                    "offset": off,
+                    "duration": 15,
+                    "segments": [
+                        {"speaker": guest, "start": 0.0, "end": 5.5},
+                        {"speaker": host, "start": 7.0, "end": 14.0},
+                    ],
+                }
+            )
+        calls = []
+
+        class Fake(CamPlus):
+            def __init__(self):
+                pass
+
+            def encode(self, pcm):
+                calls.append((len(pcm), int(pcm[0])))
+                return other
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "crops.wav"
+            with wave.open(str(path), "wb") as audio:
+                audio.setparams((1, 2, SR, 0, "NONE", ""))
+                samples = (np.arange(30 * SR) // 1600).astype("<i2")
+                audio.writeframes(samples.tobytes())
+            for rows in (chunks, chunks[::-1]):
+                calls.clear()
+                x, y = Fake().link(path, rows, prepared=prepared)
+                self.assertEqual(x["a"], y["b"])
+                self.assertEqual(x["b"], y["a"])
+                self.assertNotEqual(x["a"], x["b"])
+                self.assertCountEqual(calls, [(WIN, v) for v in (0, 24, 150, 174)])
+                x, y = Fake().link(path, rows, mode="offline", prepared=prepared)
+                self.assertEqual(len(set(x.values()) | set(y.values())), 3)
+                self.assertEqual(len(calls), 4)
+
+    def test_single_crop_review_requires_strong_unambiguous_evidence(self):
+        from speaker import reconcile_crops
+
+        a, b, host, extra = np.eye(4)
+        other = 0.48 * a + np.sqrt(1 - 0.48**2) * b
+        guest = 0.48 * a + np.sqrt(1 - 0.48**2) * extra
+        left = {"h": (host, 10), "x": (a, 5.5)}
+        right = {"h": (host, 10), "y": (other, 5.5)}
+
+        def forbidden(*args):
+            self.fail("Ineligible pair triggered extra CAM++ work")
+
+        for rows in (
+            [left, dict(right, y=(other, 7))],
+            [left, {"y": (other, 5.5)}],
+            [dict(left, y=(other, 5.5)), {"h": (host, 10)}],
+            [left, right, {"h": (host, 10), "z": (guest, 5.5)}],
+            [left, *[right] * 32],
+        ):
+            cluster(rows, recurrent=True, edges=forbidden)
+        # A high peak alone cannot override a weak aggregate.
+        x, y = cluster([left, right], recurrent=True, edges=lambda w, k: (a, -a))
+        self.assertNotEqual(x["x"], y["y"])
+        # The pooled score improves, but no edge pair is strong enough.
+        weak = 0.7 * a + np.sqrt(1 - 0.7**2) * b
+        x, y = cluster(
+            [left, right],
+            recurrent=True,
+            edges=lambda w, k: (a, a) if not w else (weak, weak),
+        )
+        self.assertNotEqual(x["x"], y["y"])
+        # Check an already split partition. The second member of the
+        # returning track must also agree before the IDs can be reunited.
+        for contradictory in (False, True):
+            items = [
+                (w, k, v, duration)
+                for w, row in enumerate([left, right, right])
+                for k, (v, duration) in row.items()
+            ]
+            ids = np.array([0, 1, 0, 2, 0, 2])
+
+            def edges(w, k, conflict=contradictory):
+                return (other, other) if conflict and w == 2 else (a, a)
+
+            reconcile_crops(items, ids, edges, 0.55, 5.0)
+            self.assertEqual(ids[3], ids[5])
+            self.assertEqual(ids[1] != ids[3], contradictory)
+
     def test_isolated_reply_recovers_one_turn_inside_a_mixed_label(self):
         a, b = np.eye(2)
         guest = 0.45 * a + np.sqrt(1 - 0.45**2) * b

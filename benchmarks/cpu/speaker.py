@@ -9,6 +9,7 @@ from __future__ import annotations
 import wave
 from collections import Counter, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
+from itertools import combinations
 from pathlib import Path
 
 import numpy as np
@@ -21,6 +22,7 @@ SHORT_MATCH = 0.15
 PRIMARY_SECONDS = 2.0
 MAX_SHORT_CANDIDATES = 3072  # Match the service's quadratic workspace limit.
 MAX_TURN_CHECKS = 64  # Only re-encode a bounded set of isolated phrases.
+MAX_CROP_ANCHORS = 32  # Two additional CAM++ calls per reviewed anchor.
 TURN_LEAD = 0.10
 # Maximum cosine loss to reconsider a duplicate, and the minimum lead
 # over the next correction. Never force a one-to-one match within a window.
@@ -119,6 +121,20 @@ def clean_audio(pcm, by_speaker, label):
     return np.concatenate(pieces)
 
 
+def read_chunk(audio, chunk):
+    audio.setpos(round(chunk["offset"] * SR))
+    return np.frombuffer(audio.readframes(round(chunk["duration"] * SR)), dtype="<i2")
+
+
+def speaker_spans(pcm, segments):
+    spans = defaultdict(list)
+    for s in segments:
+        a, b = max(s["start"], 0), min(s["end"], len(pcm) / SR)
+        if a < b:
+            spans[s["speaker"]].append((a, b))
+    return spans
+
+
 class CamPlus:
     def __init__(self, onnx_path: Path, threads: int = 2):
         import onnxruntime as ort
@@ -154,11 +170,7 @@ class CamPlus:
         return unit(np.sum([self.encode(w) for w in windows(speech)], axis=0))
 
     def extract(self, pcm, segments):
-        spans = defaultdict(list)
-        for s in segments:
-            a, b = max(s["start"], 0), min(s["end"], len(pcm) / SR)
-            if a < b:
-                spans[s["speaker"]].append((a, b))
+        spans = speaker_spans(pcm, segments)
         features = {}
         for label in sorted(spans):
             speech = clean_audio(pcm, spans, label)
@@ -169,6 +181,15 @@ class CamPlus:
                 continue
             features[label] = (self.encode_speech(speech), len(speech) / SR)
         return features
+
+    def edge_features(self, wav_path, chunk, label):
+        """Read the two ends of a borderline anchor only on a review."""
+        with wave.open(str(wav_path), "rb") as audio:
+            pcm = read_chunk(audio, chunk)
+        speech = clean_audio(pcm, speaker_spans(pcm, chunk["segments"]), label)
+        if not WIN < len(speech) < 2 * WIN:
+            raise ValueError("CAM++ crop does not match prepared features")
+        return self.encode(speech[:WIN]), self.encode(speech[-WIN:])
 
     def extract_windows(self, wav_path, chunks, workers):
         """Extract independent voice features in the order supplied."""
@@ -185,23 +206,18 @@ class CamPlus:
             ):
                 raise ValueError("Expected PCM16 mono at 16 kHz")
 
-            def read(chunk):
-                audio.setpos(round(chunk["offset"] * SR))
-                return np.frombuffer(
-                    audio.readframes(round(chunk["duration"] * SR)), dtype="<i2"
-                )
-
             if workers == 1:
-                result = [self.extract(read(c), c["segments"]) for c in chunks]
+                result = [
+                    self.extract(read_chunk(audio, c), c["segments"]) for c in chunks
+                ]
             else:
                 with ThreadPoolExecutor(max_workers=workers) as pool:
                     pending = deque()
                     for chunk in chunks:
                         if len(pending) >= workers:
                             result.append(pending.popleft().result())
-                        pending.append(
-                            pool.submit(self.extract, read(chunk), chunk["segments"])
-                        )
+                        pcm = read_chunk(audio, chunk)
+                        pending.append(pool.submit(self.extract, pcm, chunk["segments"]))
                     result.extend(job.result() for job in pending)
         return result
 
@@ -236,7 +252,11 @@ class CamPlus:
         if mode == "offline":
             return cluster(result, similarity, min_seconds, chunks=chunks)
         if mode == "recurrent":
-            links = cluster(result, similarity, min_seconds, recurrent=True, chunks=chunks)
+            links = cluster(
+                result, similarity, min_seconds, recurrent=True, chunks=chunks,
+                edges=lambda w, k: self.edge_features(wav_path, chunks[w], k),
+            )
+
             def encode_turn(w, a, b):
                 with wave.open(str(wav_path), "rb") as audio:
                     audio.setpos(round(chunks[w]["offset"] * SR) + a)
@@ -742,6 +762,71 @@ def separate_reciprocal_pairs(items, chunks, assigned, similarity, min_seconds):
             next_id += 1
 
 
+def reconcile_crops(items, assigned, edges, similarity, min_seconds):
+    """Revisit a possible split based on just one center crop per anchor.
+
+    Require disjoint observations alongside a shared recurring speaker.
+    Both tracks must be too short for the ordinary multi-crop sampler.
+    Do not let one new match become evidence for another.
+    """
+    windows = defaultdict(set)
+    anchors = defaultdict(list)
+    present = defaultdict(set)
+    for i, (window, _, _, seconds) in enumerate(items):
+        track = assigned[i]
+        windows[track].add(window)
+        if seconds >= min_seconds:
+            anchors[track].append(i)
+            present[window].add(track)
+    single_crop = [
+        t
+        for t, members in anchors.items()
+        if all(WIN < round(items[i][3] * SR) < 2 * WIN for i in members)
+        and len({items[i][0] for i in members}) == len(members)
+    ]
+    if not 2 <= len(single_crop) <= MAX_CROP_ANCHORS:
+        return
+    candidate = None
+    for a, b in combinations(single_crop, 2):
+        if len(anchors[a]) > 1:
+            a, b = b, a
+        if len(anchors[a]) != 1 or windows[a] & windows[b]:
+            continue
+        i = anchors[a][0]
+        others = anchors[b]
+        if len(others) + 1 > MAX_CROP_ANCHORS:
+            continue
+        # One other participant must be independently present throughout.
+        if not set.intersection(*(present[items[j][0]] for j in [i, *others])):
+            continue
+        if not all(
+            LONG_MATCH <= items[i][2] @ items[j][2] < similarity for j in others
+        ):
+            continue
+        if candidate is not None:
+            return
+        candidate = i, others
+    if candidate is None:
+        return
+
+    def expanded(i):
+        w, label, middle, _ = items[i]
+        crops = np.stack(edges(w, label))
+        return unit(middle + crops.sum(axis=0)), crops
+
+    i, others = candidate
+    x, clips = expanded(i)
+    peak = -1
+    for j in others:
+        y, other = expanded(j)
+        if x @ y < max(similarity, items[i][2] @ items[j][2] + TURN_LEAD):
+            return
+        peak = max(peak, np.max(clips @ other.T))
+    # At least one edge pair must halve the usual cosine distance.
+    if peak >= (1 + similarity) / 2:
+        assigned[assigned == assigned[i]] = assigned[others[0]]
+
+
 def isolated_turns(chunk):
     """Return clean, non-overlapping turns with a 100 ms guard on both sides."""
     spans = [
@@ -841,11 +926,16 @@ def overlapping_anchors(segments, local, anchors):
     }
 
 
-def cluster(features, similarity=0.55, min_seconds=5.0, *, recurrent=False, chunks=None):
+def cluster(
+    features, similarity=0.55, min_seconds=5.0, *, recurrent=False, chunks=None,
+    edges=None,
+):
     """Link stable local speakers first, then assign short turns to a centroid.
 
     Average linkage operates on local speakers, not frames or all segments.
     For too few stable local speakers, keep greedy linking as a fallback.
+    Optional edges(window, label) returns two endpoint embeddings
+    for a speaker whose original feature used only the center of the audio.
     """
     items = [
         (idx, label, x, seconds)
@@ -903,6 +993,8 @@ def cluster(features, similarity=0.55, min_seconds=5.0, *, recurrent=False, chun
         recover_short_speakers(items, anchors, centers, assigned, similarity, min_seconds)
         if chunks is not None:
             separate_reciprocal_pairs(items, chunks, assigned, similarity, min_seconds)
+        if edges is not None:
+            reconcile_crops(items, assigned, edges, similarity, min_seconds)
     ids = {}
     result = [{} for _ in features]
     for (idx, local, _, _), gid in zip(items, assigned):
