@@ -1940,6 +1940,82 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
         links = cluster(windows, recurrent=True)
         self.assertEqual(set(links[-1].values()), {links[0]["a"]})
 
+    def test_brief_response_can_precede_the_first_reliable_window(self):
+        # A 1.5 s answer cannot seed the greedy matcher, even when the
+        # independent follow-up would have been an unambiguous match.
+        a = np.array([1.0, 0.0, 0.0])
+        b = np.array([0.25, np.sqrt(1 - 0.25**2), 0.0])
+        c = np.array([0.0, 0.0, 1.0])
+        first = {"a": (a, 1.5), "b": (b, 3.2)}
+        second = {"a": (b, 3.0), "b": (a, 3.5)}
+        original = cluster([first, second])
+        self.assertEqual(original[0]["a"], original[0]["b"])
+        for extra in (False, True):
+            if extra:
+                first["c"] = (c, 3.0)
+                second["d"] = (c, 3.0)
+            for reverse in (False, True):
+                rows = [first, {}, second]
+                if reverse:
+                    rows.reverse()
+                links = cluster(rows, recurrent=True)
+                x, gap, y = links[::-1] if reverse else links
+                self.assertFalse(gap)
+                self.assertNotEqual(x["a"], x["b"])
+                self.assertEqual(x["a"], y["b"])
+                self.assertEqual(x["b"], y["a"])
+                if extra:
+                    self.assertEqual(x["c"], y["d"])
+                    self.assertNotIn(x["c"], (x["a"], x["b"]))
+
+    def test_speakers_can_take_turns_giving_the_short_reply(self):
+        x = np.array([1.0, 0.0])
+        y = np.array([0.25, np.sqrt(1 - 0.25**2)])
+        first = {"reply": (x, 1.5), "main": (y, 3.5)}
+        second = {"reply": (y, 1.5), "main": (x, 3.5)}
+        for rows in ([first, second], [second, first]):
+            a, b = cluster(rows, recurrent=True)
+            self.assertNotEqual(a["reply"], a["main"])
+            self.assertEqual(a["reply"], b["main"])
+            self.assertEqual(a["main"], b["reply"])
+
+    def test_sparse_pairs_keep_valid_numbering_and_use_configured_thresholds(self):
+        a, b, c = np.eye(3)
+        # Two clear voices already have independent IDs. Keep the order
+        # seeded by the first primary speaker, including with silent windows.
+        first = {"reply": (a, 1.5), "main": (b, 3.2)}
+        last = {"other": (b, 3.0), "return": (a, 3.5)}
+        rows = [{}, first, {}, last, {}]
+        self.assertEqual(cluster(rows, recurrent=True), cluster(rows))
+        b = b * np.sqrt(1 - 0.25**2) + a * 0.25
+        first["main"] = b, 3.2
+        last["other"] = b, 3.0
+        last["return"] = a * 0.8 + c * 0.6, 3.5
+        self.assertNotEqual(cluster(rows, recurrent=True), cluster(rows))
+        for config in ({"similarity": 0.7}, {"min_seconds": 5.5}):
+            self.assertEqual(cluster(rows, recurrent=True, **config), cluster(rows))
+
+    def test_brief_window_proof_requires_complete_independent_pairs(self):
+        a = np.array([1.0, 0.0, 0.0])
+        b = np.array([0.25, np.sqrt(1 - 0.25**2), 0.0])
+        c = np.array([0.0, 0.0, 1.0])
+        first = {"a": (a, 1.5), "b": (b, 3.2)}
+        second = {"a": (b, 3.0), "b": (a, 3.5)}
+        for rows in (
+            [first, {**second, "b": (a, 3.49)}],
+            [first, {**second, "a": (b, 1.79)}],
+            [first, {"a": (b, 3.0)}, {"b": (a, 3.5)}],
+            [{"a": (a, 1.5)}, {"b": (b, 3.2)}, second],
+            [first, {**second, "b": (a * 0.7 + c * np.sqrt(0.51), 3.5)}],
+            [first, {**second, "b": (b, 3.5)}],
+            [first, {**second, "b": (c, 3.5)}],
+            [first, {**second, "extra": (c, 5.0)}],
+            [first, second, {"late": (a, 1.5)}],
+            [{**first, "a": (b, 1.5)}, second],
+            [first, {"r": (a, 3.4), "s": (a, 3.4)}],
+        ):
+            self.assertEqual(cluster(rows, recurrent=True), cluster(rows))
+
     def test_mutual_matches_preserve_a_short_reply_next_to_a_similar_voice(self):
         # The long voices clear the normal merge threshold. The first
         # reply is too short to participate in the original clustering.

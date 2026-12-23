@@ -116,11 +116,11 @@ MOSS 在一次生成中写出时间、说话人编号和正文。`amx-cpu` 的�
 
 同一位发言人在第一窗叫 `S01`，第二窗可能变成 `S02`。只按数字合并会把人弄混。CPU 代码先完成所有窗口的转写，再执行以下处理。
 
-- [`clean_audio`](../benchmarks/cpu/speaker.py#L75) 按“窗口、局部编号”收集语音，尽量剔除其他人说话的区间及两侧 0.1 秒。干净部分不足半秒时退回最长原始发言。最终不足约 1/3 秒会跳过特征提取。
-- [`CamPlus.extract`](../benchmarks/cpu/speaker.py#L137) 取最多 3 个约 3 秒的片段，计算 80 维滤波器组特征，用 ONNX 模型提取 192 维声纹，合成单位向量。
-- [`cluster`](../benchmarks/cpu/speaker.py#L277) 默认用累计至少 5 秒的局部说话人建簇。采用余弦距离和平均连接，默认距离阈值 0.45。短样本分给最近中心，可靠样本不足两个时改用顺序匹配。全场编号仅在当前录音中有效。`online` 在这里表示按顺序匹配，整条调度仍在转写完成后执行。
-- [`--link recurrent`](../benchmarks/cpu/speaker.py#L254) 只复核长发言集中在同一窗口的簇。先冻结在至少两个窗口有长发言的中心，再为每个孤立簇找最相似的中心。相似度达到已有长发言阈值 0.36 才合并。只出现过一次的独立来宾可以保留。匹配不需要参考人数，仍可能把音色相似的两个人合并。
-- [`merge`](../benchmarks/cpu/run.py) 把片段裁到窗内，再加上原始偏移。以第二个 60 秒窗为例，`[59.12, 60.02]` 变为 `[119.12, 120.00]`。未开声纹时局部 `S02` 变为 `C0001-S02`。开启后若映射缺失，会回填 `S01` 并增加 `unmatched_segments`，复核时要看计数。
+- [`clean_audio`](../benchmarks/cpu/speaker.py) 按窗口和局部编号收集语音。先合并本人的重叠区间，再尽量剔除其他人的发言及两侧各 0.1 秒，只拼接至少 0.25 秒的净语音。净语音不足半秒时改取本人最长的原始发言。
+- [`CamPlus.extract`](../benchmarks/cpu/speaker.py) 从整窗的净语音中取最多 3 个约 3 秒的片段，计算 80 维滤波器组特征，用 ONNX 提取 192 维声纹并归一化。短应答可循环补齐到模型输入长度，聚类仍按实际发言时长判断。
+- [`cluster`](../benchmarks/cpu/speaker.py) 默认以累计至少 5 秒的局部声轨建簇，按余弦距离做平均连接，默认距离阈值为 0.45。若两组人反复在同窗被区分开，程序会复核合并决定。长声轨不足两条时先做顺序匹配。
+- [`--link recurrent`](../benchmarks/cpu/README.md) 是启用 CAM++ 后的默认方式。它利用其他窗口的独立声纹复核重复编号、孤立来宾和短回答。即使首窗回答不足 2 秒，只要两窗声纹全部逐一对应、没有竞争声纹且每对累计时长足够，也有机会纠正顺序匹配的误并。没有足够的语音、两人音色过于接近或局部发言已混在一起时仍可能分错。全局编号只在当前录音中有效，推理不需要预设人数。
+- [`merge`](../benchmarks/cpu/run.py) 把片段裁到窗内，再加上原始偏移。以第二个 60 秒窗为例，`[59.12, 60.02]` 变为 `[119.12, 120.00]`。有单句更正时优先取该句的归属，其次取局部编号映射。未开声纹或映射缺失时保留带窗口前缀的编号，如 `C0001-S02`。启用声纹后缺失的映射会增加 `unmatched_segments`，应当复核。
 
 原应用另有[逐字符解析器](../moss_transcribe_diarize/transcript_parser.py#L19)。读到候选结束时间后，等待下一个 `[` 或 `close()` 才提交片段，这样正文中的部分数字方括号能保留。CLI 和 Web 都显式传入 [`postprocess=False`](../moss_transcribe_diarize/app/jobs.py#L395)，保留原始分段。[ASS 导出](../moss_transcribe_diarize/subtitle/export.py#L65) 通过不同垂直位置显示重叠发言。Web 每个 `JobManager` 有一个后台工作线程，重启后中断任务标为失败，已保存片段可直接编辑和重新渲染。
 
@@ -147,7 +147,7 @@ MOSS 在一次生成中写出时间、说话人编号和正文。`amx-cpu` 的�
 |---|---|---|
 | HF 长音频尾句缺失 | [默认生成上限](../moss_transcribe_diarize/app/cli.py#L39) 2,048。给解析器一条完整发言加一条未闭合发言，只保留第一条 | 对比 `raw_transcript.txt` 和 `segments.json`，查生成数及 EOS。加大 `max_length` 不会自动提高输出预算 |
 | 窗口边界的极短片段 | [`merge`](../benchmarks/cpu/run.py) 处理 60 秒窗内的 `[60.00, 60.01]` 时会裁去整段 | 即使越界不足 10 毫秒，零长度区间也会计入 `dropped_segments`。查看 `timestamp_anomalies` 中的原始时间 |
-| 同一个人跨窗换号 | 缺失映射时会回填 `S01` | 查 `local_speaker`、`speaker`、`unmatched_segments` 和可用发言时长。窗口内部模型已混淆的人，单靠跨窗映射通常无法拆开 |
+| 同一个人跨窗换号 | 局部编号会重置，声纹相似或证据不足时仍可能误并或误拆 | 核对 `local_speaker`、`speaker` 和净发言时长。若 `unmatched_segments` 非零，检查保留窗口前缀的片段。人数正确时也要检查逐人对应 |
 | 改了本地模型代码却无变化 | [模型](../moss_transcribe_diarize/app/model_runner.py#L33)与[处理器](../moss_transcribe_diarize/app/model_runner.py#L191)通过 Auto 类和 `trust_remote_code=True` 加载 | 对照运行时类的模块路径及模型快照，确认实际加载哪份实现 |
 | 加速开关开了但耗时未降 | 预填充小尾块会走常规运算，独立解码批量也受槽数限制 | 核对 `amx_stages`、`mean_active_slots`、`worker_gap_s`、输出 token 总数和峰值内存 |
 

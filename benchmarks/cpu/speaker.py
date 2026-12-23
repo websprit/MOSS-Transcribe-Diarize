@@ -1011,6 +1011,38 @@ def overlapping_anchors(segments, local, anchors):
     }
 
 
+def sparse_pairs(items, links, similarity, min_seconds):
+    """Confirm brief first-window replies merged by the greedy matcher.
+
+    Only two equally populated windows can supply this evidence. Every
+    local voice needs a unique strong match in the other window and no
+    competing match, even among labels from its own window.
+    """
+    count = len(items)
+    if count % 2 or not 4 <= count <= MAX_SHORT_CANDIDATES:
+        return None
+    n = count // 2
+    first, second = items[:n], items[n:]
+    if not first[0][0] == first[-1][0] < second[0][0] == second[-1][0]:
+        return None
+    if len(set(links[first[0][0]].values())) == n:
+        return None
+
+    vectors = np.stack([v for _, _, v, _ in items])
+    scores = vectors @ vectors.T
+    np.fill_diagonal(scores, 0)
+    matches = scores >= LONG_MATCH
+    if not np.all(matches.sum(axis=1) == 1):
+        return None
+    partners = matches[n:].argmax(axis=1).tolist()
+    for j, i in enumerate(partners):
+        if i >= n or scores[n + j, i] < (1 + similarity) / 2:
+            return None
+        if first[i][3] + second[j][3] < min_seconds:
+            return None
+    return list(range(n)) + partners
+
+
 def cluster(
     features, similarity=0.55, min_seconds=5.0, *, recurrent=False, chunks=None,
     edges=None,
@@ -1018,7 +1050,8 @@ def cluster(
     """Link stable local speakers first, then assign short turns to a centroid.
 
     Average linkage operates on local speakers, not frames or all segments.
-    For too few stable local speakers, keep greedy linking as a fallback.
+    With too few anchors, use greedy linking. Recurrent mode also checks
+    whether a later window independently confirms a merged reply.
     Optional edges(window, label) returns two endpoint embeddings
     for a speaker whose original feature used only the center of the audio.
     """
@@ -1030,7 +1063,12 @@ def cluster(
     anchors = [i for i, (_, _, _, t) in enumerate(items) if t >= min_seconds]
     if len(anchors) < 2:
         tracker = Tracker()
-        return [tracker.match(chunk) for chunk in features]
+        links = [tracker.match(chunk) for chunk in features]
+        pairs = sparse_pairs(items, links, similarity, min_seconds) if recurrent else None
+        if pairs is not None:
+            for (window, local, _, _), track in zip(items, pairs):
+                links[window][local] = f"S{track + 1:02d}"
+        return links
     x = np.stack([item[2] for item in items])
     samples = x[anchors]
     windows = [items[i][0] for i in anchors]
