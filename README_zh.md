@@ -27,7 +27,7 @@ MOSS-Transcribe-Diarize 0.9B 支持 50+ 种语言。
 
 **从这里开始：** [本地运行](#快速开始) · [字幕 Web 应用](#字幕-web-应用) · [0.9B 模型下载](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) · [评测](#评测) · [微调指南](FINETUNING.md)
 
-[Intel AMX CPU 版快速开始](benchmarks/cpu/README.md) · [源码导读](docs/cpu-walkthrough.md) · [Xeon 实测](docs/amx.md#xeon-连续一小时实测) · [Linux 离线验收](benchmarks/cpu/linux.md)。8 vCPU Xeon 上，混合量化 GGUF 使用 120 秒窗处理 MS-Bench S01 的连续一小时，用时 **4 分 18 秒**。未指定人数，自动识别出 4 人。词错误率 39.17%，说话人分离错误率 41.17%。推理结束后用人工标注比较配置。详见[十轮计时和评分](benchmarks/cpu/results/xeon-s01-auto.csv)。
+[Intel AMX CPU 版快速开始](benchmarks/cpu/README.md) · [源码导读](docs/cpu-walkthrough.md) · [Xeon 实测](docs/amx.md#xeon-连续一小时实测) · [Linux 离线验收](benchmarks/cpu/linux.md)。8 vCPU Xeon 使用 `xeon-8-draft` 处理 MS-Bench S01 的连续一小时，三次中位用时 **3 分 1.07 秒**，最慢 182.16 秒。每次都自动识别出 4 人。30 个 120 秒窗的原始词元、时间戳、正文和最终说话人编号与逐步解码一致。词错误率 39.17%，说话人分离错误率 41.17%。此会议参与了调优。[查看计时与评分](benchmarks/cpu/results/xeon-s01-draft.csv)
 
 ## 最新动态
 

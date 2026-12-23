@@ -1,12 +1,11 @@
 #pragma once
 #include "amx_ops.hpp"
 #ifdef MTD_AMX_AVAILABLE
+#include "amx_softmax.hpp"
 #include "ggml.h"
 #include <atomic>
 #include <limits>
 #include <vector>
-
-extern "C" double ggml_vec_soft_max_f32(int n, float *y, const float *x, float m);
 
 namespace mtd_cpu::tiles {
 // Whisper self-attention and causal Qwen3 prompt attention. QK^T and
@@ -123,15 +122,23 @@ class Attention {
         float largest = -std::numeric_limits<float>::infinity();
         std::fill(scores + n, scores + padded, largest);
 #if defined(__AVX512F__) && !defined(MTD_AMX_SIMULATE)
-        __m512 peak = _mm512_set1_ps(largest);
-        for (int i = 0; i < padded; i += 16)
-            peak = _mm512_max_ps(peak, _mm512_loadu_ps(scores + i));
-        largest = _mm512_reduce_max_ps(peak);
+        __m512 peak[4];
+        for (auto &v : peak)
+            v = _mm512_set1_ps(largest);
+        int i = 0;
+        for (; i + 64 <= padded; i += 64)
+            for (int j = 0; j < 4; ++j)
+                peak[j] = _mm512_max_ps(peak[j], _mm512_loadu_ps(scores + i + j * 16));
+        for (; i < padded; i += 16)
+            peak[0] = _mm512_max_ps(peak[0], _mm512_loadu_ps(scores + i));
+        for (int j = 1; j < 4; ++j)
+            peak[0] = _mm512_max_ps(peak[0], peak[j]);
+        largest = _mm512_reduce_max_ps(peak[0]);
 #else
         for (int j = 0; j < n; ++j)
             largest = std::max(largest, scores[j]);
 #endif
-        float inv = 1.f / float(ggml_vec_soft_max_f32(padded, scores, scores, largest));
+        float inv = 1.f / float(exp_scores(scores, padded, largest));
         // Normalize as we pack, retaining ggml's original softmax reduction.
         for (int i = 0; i < padded; i += 32) {
 #if !defined(MTD_AMX_SIMULATE) && defined(__AVX512BF16__)

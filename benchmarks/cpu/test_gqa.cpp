@@ -3,6 +3,7 @@
 // contain NaNs so reading past the causal boundary is visible.
 #include "cpu_gqa.hpp"
 #include "cpu_gqa_int8.hpp"
+#include "cpu_verify.hpp"
 #include "ggml-cpu.h"
 #include <algorithm>
 #include <chrono>
@@ -14,6 +15,75 @@
 #include <vector>
 #include <cmath>
 using namespace moss_cpu::gqa;
+
+static bool check_stride() {
+    Layout layout;
+    layout.capacity = 4;
+    layout.active = 3;
+    layout.physical = {3, 2, 0, 1};
+    constexpr int heads = 8, stride = 23, extent = 27;
+    const int lengths[] = {19, 1, stride};
+    const int rows = layout.capacity * heads;
+    std::mt19937 rng(923);
+    std::vector<Half> data(rows * extent * dim + 2);
+    for (auto &x : data)
+        x = Half(rng());
+    auto expected = data;
+    for (int lane = 0; lane < layout.active; ++lane) {
+        for (int head = 0; head < heads; ++head) {
+            int offset = (layout.physical[lane] * heads + head) * dim;
+            std::copy_n(data.data() + 1 + offset * stride, lengths[lane] * dim,
+                        expected.data() + 1 + offset * extent);
+        }
+    }
+    layout.expand(data.data() + 1, heads, stride, extent, lengths);
+    return data == expected;
+}
+
+// Use distinct token IDs for the two ways to spell adjacent brackets.
+// In particular, the model can emit "]", "[S" instead of "][", "S".
+static bool check_format() {
+    struct Vocab {
+        std::vector<std::string> names{"0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+                                       "[", ".", "]", "][", "[S", ".[", "word"};
+        int32_t token_to_id(const std::string &s) const {
+            const auto it = std::find(names.begin(), names.end(), s);
+            return it == names.end() ? -1 : int32_t(it - names.begin());
+        }
+        int32_t eos_id() const { return 42; }
+        const std::string &token(int32_t id) const { return names.at(id); }
+    } tok;
+    moss_cpu::FormatDraft off(tok, 0), tags(tok, 1), time(tok, 2);
+    auto check = [&](const moss_cpu::FormatDraft &format, const std::vector<int32_t> &ids,
+                     const std::vector<int32_t> &expected) {
+        auto d = format.propose(tok, ids);
+        if (d.count != int(expected.size()) || !std::equal(expected.begin(), expected.end(), d.ids.begin()))
+            return false;
+        auto predictions = expected;
+        predictions.push_back(tok.eos_id());
+        if (d.accepted(predictions.data()) != d.count)
+            return false;
+        for (int j = 0; j < d.count; ++j) {
+            predictions[j] = tok.eos_id();
+            if (d.accepted(predictions.data()) != j)
+                return false;
+            predictions[j] = expected[j];
+        }
+        return true;
+    };
+    const std::vector<int32_t> first{10, 0, 11, 0, 0};
+    const std::vector<int32_t> end{16, 15, 1, 0, 4, 11, 2, 8}; // word.[104.28
+    return check(off, first, {}) && check(tags, first, {12, 14, 0}) &&
+           check(tags, end, {13}) && check(time, end, {13, 1, 0}) &&
+           check(time, {12, 14, 1, 0}, {12}) && check(time, {16, 16}, {}) &&
+           check(time, {13, 2, 11, 4, 0}, {12, 14, 0}) &&
+           check(time, {15, 2, 1, 11, 1, 2, 13, 2, 1}, {11}) &&
+           check(time, {13, 2, 1, 11, 1, 2, 12, 14, 0, 2, 12, 16, 10}, {2}) &&
+           check(time, {16, 10, 16, 10, 13, 2, 1, 11, 1, 2, 12, 14, 0, 2, 12, 16}, {10, 2}) &&
+           check(time, {16, 10, 16}, {}) && check(time, {16, 10, 16, 12, 16, 10, 16}, {}) &&
+           check(tags, {16, 10, 16, 10, 16}, {}) &&
+           check(time, {10}, {}) && check(time, {15}, {}) && check(time, {}, {});
+}
 
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
 // Compare the packed reduction and register accumulators with the original
@@ -36,10 +106,15 @@ static bool check_f16_pair() {
             float expected[2 * dim]{}, actual[2 * dim], inv[2];
             auto *s = baseline.data();
             logits(q.data(), k.data() + 1, stride, n, s, s + n);
-            logits8(q.data(), k.data() + 1, stride, n, scores.data(), scores.data() + n);
+            F peaks = logits8(q.data(), k.data() + 1, stride, n, scores.data(), scores.data() + n,
+                              splat(-INFINITY));
             if (std::memcmp(s, scores.data(), 2 * n * sizeof(float)))
                 return false;
             softmax(s, n, inv);
+            float trial[2];
+            softmax(scores.data(), n, trial, peaks);
+            if (std::memcmp(trial, inv, sizeof(inv)) || std::memcmp(s, scores.data(), 2 * n * sizeof(float)))
+                return false;
             int t = 0;
             for (; t + 4 <= n; t += 4)
                 reduce<4>(v.data() + 1 + t * stride, stride, s + t, s + n + t, expected);
@@ -50,6 +125,39 @@ static bool check_f16_pair() {
             pair(q.data(), k.data() + 1, v.data() + 1, stride, n, actual, scores.data());
             if (std::memcmp(expected, actual, sizeof(expected)))
                 return false;
+        }
+    }
+    return true;
+}
+#endif
+
+#ifdef MTD_VNNI_GQA
+static bool check_shared_history() {
+    // Every query sees one more position than the previous query. Compare
+    // against separate scans including tile boundaries and short tails.
+    std::mt19937 rng(733);
+    constexpr int cap = 4096, pitch = 2 * dim * 8;
+    constexpr int rows = moss_cpu::Draft::max_extra + 1;
+    auto sample = [&]() { return (int(rng() % 2047) - 1023) / 701.f; };
+    std::vector<float> q(rows * pitch), out(q.size()), expected(2 * dim), scores(2 * cap * rows);
+    std::vector<Half> k(cap * dim), v(k.size());
+    for (auto &x : q)
+        x = sample();
+    for (auto *half : {&k, &v})
+        for (auto &x : *half)
+            x = ggml_fp32_to_fp16(sample());
+    for (int n : {1, 2, 7, 8, 15, 16, 17, 31, 32, 33, 45, 47, 48, 49, 60, 63, 64, 65, 95, 96, 97,
+                  126, 127, 128, 131, 427, 1639, 2913, 3584, cap - rows + 1}) {
+        for (int size = 1; size <= rows; ++size) {
+            std::fill(out.begin(), out.end(), -1234.f);
+            many(q.data(), pitch, k.data(), v.data(), n, size, out.data(), scores.data());
+            for (int i = 0; i < size; ++i) {
+                pair(q.data() + pitch * i, k.data(), v.data(), dim, n + i, expected.data(), scores.data());
+                if (std::memcmp(expected.data(), out.data() + pitch * i, sizeof(float) * 2 * dim))
+                    return false;
+                if (out[pitch * i + 2 * dim] != -1234.f)
+                    return false;
+            }
         }
     }
     return true;
@@ -78,6 +186,72 @@ struct Trial {
     }
 };
 #ifdef MTD_VNNI_GQA
+// Reuse one 32-row graph with different lane sizes and physical slot
+// assignments. Poison unused slots and positions beyond the proposed tail.
+static bool check_packed_graph(ggml_threadpool_t pool, int threads) {
+    constexpr int heads = 8, slots = 16, span = 96, pitch = 2 * heads * dim, rows = 32;
+    const int sizes[] = {4, 1, 2, 3, 4, 4, 2, 1, 3, 2, 2, 4};
+    auto *ctx = ggml_init({16 * 1024 * 1024, nullptr, false});
+    auto *k = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, dim, span, heads, slots);
+    auto *v = ggml_dup_tensor(ctx, k);
+    auto *q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, dim, 1, heads * 2, rows);
+    auto *pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, rows);
+    auto *p = static_cast<int32_t *>(pos->data);
+    auto *queries = static_cast<float *>(q->data);
+    std::mt19937 rng(717);
+    auto sample = [&]() { return float(int(rng() % 1025) - 512) / 301.f; };
+    std::generate_n(queries, rows * pitch, sample);
+    Verify verify(slots, true);
+    auto &layout = verify.layout;
+    auto *out = verify.attention(ctx, q, k, v, pos);
+    Trial trial(ctx, out, pool, threads);
+    std::vector<float> expected(rows * pitch), scores(span * 2);
+    for (int pass = 0; pass < 2; ++pass) {
+        for (auto *t : {k, v})
+            std::fill_n(static_cast<Half *>(t->data), ggml_nelements(t), ggml_fp32_to_fp16(NAN));
+        int at = 0;
+        layout.active = int(sizeof(sizes) / sizeof(*sizes));
+        for (int lane = 0; lane < layout.active; ++lane) {
+            const int count = sizes[pass ? layout.active - 1 - lane : lane];
+            const int slot = (lane * 7 + pass + 5) % slots;
+            const int first = (lane * 31 + pass * 18) % (span - count + 1);
+            layout.physical[lane] = slot;
+            layout.begin[lane] = at;
+            for (int r = 0; r < count; ++r) {
+                layout.owner[at + r] = lane;
+                p[at + r] = first + r;
+            }
+            for (int h = 0; h < heads; ++h) {
+                const auto offset = (slot * heads + h) * span * dim;
+                auto *keys = static_cast<Half *>(k->data) + offset;
+                auto *values = static_cast<Half *>(v->data) + offset;
+                for (auto *data : {keys, values})
+                    std::generate_n(data, (first + count) * dim, [&]() { return ggml_fp32_to_fp16(sample()); });
+                for (int r = 0; r < count; ++r) {
+                    const int index = (at + r) * pitch + 2 * dim * h;
+                    pair(queries + index, keys, values, dim, first + r + 1, expected.data() + index,
+                         scores.data());
+                }
+            }
+            at += count;
+        }
+        layout.begin[layout.active] = at;
+        GGML_ASSERT(at == rows);
+        for (bool share : {false, true}) {
+            layout.share = share;
+            layout.pairs.store(0);
+            trial.evaluate(1);
+            if (layout.pairs.load() != rows * heads ||
+                std::memcmp(out->data, expected.data(), expected.size() * sizeof(float))) {
+                ggml_free(ctx);
+                return false;
+            }
+        }
+    }
+    ggml_free(ctx);
+    return true;
+}
+
 // Each value block has 16 scales. Keep the multiplication and FMA order
 // bit-exact for every possible tail, including a reused partial block.
 static bool check_value_scales() {
@@ -257,6 +431,14 @@ static int check_vnni_gqa() {
 }
 
 int main(int argc, char **argv) {
+    if (!check_stride()) {
+        std::fprintf(stderr, "KV stride expansion corrupted the cache\n");
+        return 12;
+    }
+    if (!check_format()) {
+        std::fprintf(stderr, "Greedy format proposal or rejection failed\n");
+        return 10;
+    }
     if (argc == 2 && !std::strcmp(argv[1], "--check-vnni-gqa"))
         return check_vnni_gqa();
     const bool bench = argc == 4 && !std::strcmp(argv[1], "--bench");
@@ -280,6 +462,12 @@ int main(int argc, char **argv) {
     }
     ggml_cpu_init();
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
+#ifdef MTD_VNNI_GQA
+    if (!check_shared_history()) {
+        std::fprintf(stderr, "Shared history differs from independent causal queries\n");
+        return 9;
+    }
+#endif
     if (!check_f16_pair()) {
         std::fprintf(stderr, "F16 GQA differs from the unblocked FP32 reduction\n");
         return 7;
@@ -287,6 +475,15 @@ int main(int argc, char **argv) {
 #endif
     auto param = ggml_threadpool_params_default(threads);
     auto pool = ggml_threadpool_new(&param);
+#ifdef MTD_VNNI_GQA
+    if (!check_packed_graph(pool, threads)) {
+        ggml_threadpool_free(pool);
+        std::fprintf(stderr, "Inconsistent packed verification layout\n");
+        return 11;
+    }
+    if (!bench)
+        std::puts("VERIFY_GQA_OK exact=1");
+#endif
     double worst = 0;
     int cases = 0;
     size_t total = 0;

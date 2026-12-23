@@ -2,9 +2,13 @@
 #include "cpu_weights.hpp"
 #include "cpu_gqa.hpp"
 #include "cpu_gqa_int8.hpp"
+#include "cpu_verify.hpp"
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 namespace moss_cpu {
 inline int round_up(int n, int multiple) { return (n + multiple - 1) / multiple * multiple; }
@@ -16,6 +20,19 @@ class Cache {
     mt::GgmlCtxPtr ctx;
     Buffer memory;
     std::vector<Tensor *> data;
+    // Only advise complete, aligned 2 MiB regions owned by this allocation.
+    // Success reports a hint. Physical page sizes remain the kernel's choice.
+    size_t advise_huge_pages() const {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        constexpr uintptr_t page = 2u << 20;
+        const auto base = reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(memory.get()));
+        const auto first = (base + page - 1) & ~(page - 1);
+        const auto end = (base + ggml_backend_buffer_get_size(memory.get())) & ~(page - 1);
+        if (base && end > first && !madvise(reinterpret_cast<void *>(first), end - first, MADV_HUGEPAGE))
+            return end - first;
+#endif
+        return 0;
+    }
     static void copy(Tensor *dst, int dst_row, Tensor *src, int src_row, int count) {
         auto *out = static_cast<uint8_t *>(dst->data) + dst_row * dst->nb[1];
         auto *in = static_cast<uint8_t *>(src->data) + src_row * src->nb[1];
@@ -24,16 +41,21 @@ class Cache {
 
   public:
     const ggml_type type;
-    const int capacity, splits; // splits is the number of independent time series per slot
+    int capacity; // Current stride in tokens between independent time series.
+    const int extent, splits; // Reserved stride and number of series per slot.
     Cache(const mt::Config &c, ggml_type type, int length, int slots, bool by_head,
           const Cache *previous, bool prefix_only)
-        : ctx(mt::make_ctx(256 * 1024, true)), type(type), capacity(length),
+        : ctx(mt::make_ctx(256 * 1024, true)), type(type), capacity(length), extent(length),
           splits(by_head ? c.text_kv_heads : 1) {
         for (int i = 0; i < 2 * c.text_layers; i++)
             data.push_back(ggml_new_tensor_2d(ctx.get(), type, c.text_head_dim * c.text_kv_heads / splits,
                                               int64_t(capacity) * slots * splits));
         memory.reset(ggml_backend_alloc_ctx_tensors(ctx.get(), mt::backend()));
         require(bool(memory), "KV cache allocation failed");
+        if (option("MTD_HUGE_KV")) {
+            require(prefix_only, "huge KV requires static paired F16 KV and AMX prefill attention");
+            std::fprintf(stderr, "KV_HUGEPAGE advised_bytes=%zu\n", advise_huge_pages());
+        }
         if (!prefix_only)
             ggml_backend_buffer_clear(memory.get(), 0);
         if (previous) {
@@ -43,6 +65,15 @@ class Cache {
                 for (int j = 0; j < slots * splits; ++j)
                     copy(data[i], j * capacity, previous->data[i], j * previous->capacity, previous->capacity);
         }
+    }
+    void expand(const gqa::Layout &layout, const int *lengths) {
+        GGML_ASSERT(type == GGML_TYPE_F16 && splits == 8 && capacity < extent);
+        for (auto *t : data) {
+            GGML_ASSERT(t->ne[0] == gqa::dim && t->ne[1] == int64_t(extent) * layout.capacity * splits);
+            layout.expand(static_cast<gqa::Half *>(t->data), splits, capacity, extent, lengths);
+        }
+        std::fprintf(stderr, "KV_EXPAND from=%d to=%d\n", capacity, extent);
+        capacity = extent;
     }
     Tensor *tensor(int i) const { return data.at(i); }
     void move(int into, int from, int count) {
@@ -62,8 +93,8 @@ inline Allocator scratch() {
 }
 
 // Prompt graphs process a block of consecutive positions for one slot.
-// Incremental graphs process one position for each live slot. Only their
-// input bytes change between iterations while the rounded lengths match.
+// Incremental graphs process one position per live slot, plus any proposed
+// continuation. Graphs with equal total row counts reuse the same storage.
 class Graph {
     static constexpr int nodes = 6144;
     mt::GgmlCtxPtr arena{
@@ -113,7 +144,8 @@ class Graph {
   public:
     const int rows, span;
     Graph(Weights &w, Cache &cache, ggml_gallocr_t alloc, int rows, int span, bool prompt, int first = 0,
-          bool output = true, gqa::Counter *pairs = nullptr, gqa::Compact *compact = nullptr)
+          bool output = true, gqa::Counter *pairs = nullptr, gqa::Compact *compact = nullptr,
+          gqa::Verify *verify = nullptr)
         : stride(cache.capacity), splits(cache.splits), begin(first), rows(rows), span(span) {
         const auto &c = w.cfg;
         const int d = c.text_head_dim, heads = c.text_heads, kv = c.text_kv_heads, hidden = c.text_hidden;
@@ -122,7 +154,7 @@ class Graph {
         pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, rows);
         indices = compact ? nullptr : ggml_new_tensor_1d(ctx, GGML_TYPE_I64, rows * splits);
         const bool tiled = prompt && w.tiled_prompt();
-        mask = (pairs || tiled) ? nullptr : ggml_new_tensor_4d(ctx, GGML_TYPE_F16, span, length, 1, batch);
+        mask = (pairs || tiled || verify) ? nullptr : ggml_new_tensor_4d(ctx, GGML_TYPE_F16, span, length, 1, batch);
         for (auto *t : {input, pos, indices, mask})
             if (t)
                 ggml_set_input(t);
@@ -149,8 +181,8 @@ class Graph {
                 ggml_build_forward_expand(gf, write);
                 const size_t slot_bytes = stride * splits * target->nb[1];
                 const size_t head_bytes = splits > 1 ? stride * target->nb[1] : ggml_row_size(cache.type, d);
-                return ggml_view_4d(ctx, target, d, span, kv, batch, target->nb[1], head_bytes, slot_bytes,
-                                    size_t(first) * slot_bytes);
+                return ggml_view_4d(ctx, target, d, span, kv, verify ? verify->layout.capacity : batch,
+                                    target->nb[1], head_bytes, slot_bytes, size_t(first) * slot_bytes);
             };
             auto *k = rotate(slice(heads, kv), kv, "attn_k_norm.weight");
             auto *v = slice(heads + kv, kv);
@@ -163,6 +195,8 @@ class Graph {
             Tensor *mix;
             if (compact) {
                 mix = compact->attention(ctx, i, q, k, v, pos);
+            } else if (verify) {
+                mix = verify->attention(ctx, q, k, v, pos);
             } else if (pairs) {
                 mix = gqa::attention(ctx, q, k, v, pos, pairs);
 #ifdef MTD_AMX_AVAILABLE
@@ -191,14 +225,18 @@ class Graph {
         require(ggml_gallocr_alloc_graph(alloc, gf), "cannot allocate Qwen3 graph");
     }
     float *embeddings() { return static_cast<float *>(input->data); }
-    const int32_t *run(const int *offsets, bool prompt) {
+    const int32_t *run(const int *offsets, bool prompt, const gqa::Layout *layout = nullptr) {
         auto *positions = static_cast<int32_t *>(pos->data);
         auto *destinations = indices ? static_cast<int64_t *>(indices->data) : nullptr;
         auto *mask_data = mask ? static_cast<ggml_fp16_t *>(mask->data) : nullptr;
         auto blocked = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
         for (int i = 0; i < rows; i++) {
-            int slot = prompt ? begin : i;
+            int slot = prompt ? begin : (layout ? layout->owner[i] : i);
             int at = offsets[slot] + (prompt ? i : 0);
+            if (layout) {
+                at += i - layout->begin[slot];
+                slot = layout->physical[slot];
+            }
             positions[i] = at;
             // A source row holds all heads for one token, in head order.
             if (destinations)
@@ -223,6 +261,13 @@ class Decoder {
     const bool paired = option("MTD_PAIRED_GQA");
     gqa::Counter pairs{0};
     std::unique_ptr<gqa::Compact> compact;
+    std::unique_ptr<gqa::Verify> verify;
+    struct Reusable {
+        Allocator memory;
+        std::unique_ptr<Graph> graph;
+    };
+    std::array<Reusable, gqa::Layout::max_rows + 1> graphs;
+    uint64_t proposed = 0, accepted = 0, groups = 0, checked = 0;
     ggml_type type;
     std::vector<int> offsets;
     std::unique_ptr<Cache> cache;
@@ -251,8 +296,8 @@ class Decoder {
     }
 
   public:
-    Decoder(Weights &weights, int parallel, int maximum, ggml_type kv)
-        : w(weights), c(w.cfg), slots(parallel), limit(maximum), type(kv), offsets(slots),
+    Decoder(Weights &weights, int parallel, int prompt_limit, int max_new, ggml_type kv)
+        : w(weights), c(w.cfg), slots(parallel), limit(prompt_limit + max_new), type(kv), offsets(slots),
           vocab(w.get("token_embd.weight")), traits(ggml_get_type_traits(vocab->type)) {
         require(c.text_heads == 16 && c.text_kv_heads == 8 && c.text_head_dim == 128 &&
                     vocab->ne[0] == c.text_hidden && vocab->ne[1] == c.text_vocab && c.text_vocab >= 16 &&
@@ -266,8 +311,20 @@ class Decoder {
         }
         require(!w.tiled_prompt() || type == GGML_TYPE_F16, "AMX prefill attention requires F16 KV");
         require(vocab->type == GGML_TYPE_F32 || (traits && traits->to_float), "cannot unpack vocabulary");
+        if (option("MTD_FORMAT_DRAFT")) {
+            require(paired && !compact && option("MTD_VNNI_DECODE") && option("MTD_STATIC_KV"),
+                    "verification needs paired F16 GQA, static KV and VNNI projections");
+            verify = std::make_unique<gqa::Verify>(slots, !option("MTD_SEPARATE_DRAFT_KV"));
+        }
         if (option("MTD_STATIC_KV"))
             reserve(limit);
+        if (verify && option("MTD_HUGE_KV")) {
+            // Retain the full reservation. Pack the heads closer initially
+            // to avoid faulting in unused ends of many 2 MiB regions. Every
+            // prompt fits, so only a decode step can need the full stride.
+            cache->capacity = round_up(std::max(prompt_limit, (3 * limit + 3) / 4), 256);
+            std::fprintf(stderr, "KV_STRIDE initial=%d reserved=%d\n", cache->capacity, cache->extent);
+        }
     }
     int32_t prefill(int slot, const std::vector<float> &prompt) {
         int n = int(prompt.size() / c.text_hidden);
@@ -296,6 +353,8 @@ class Decoder {
     void move(int into, int from) {
         if (compact)
             compact->move(into, from);
+        else if (verify)
+            std::swap(verify->layout.physical[into], verify->layout.physical[from]);
         else
             cache->move(into, from, offsets[from]);
         offsets[into] = offsets[from];
@@ -314,22 +373,81 @@ class Decoder {
         if (!step || step->rows != active || step->span != span)
             step = std::make_unique<Graph>(w, *cache, decode_mem.get(), active, span, false, 0, true,
                                            paired ? &pairs : nullptr, compact.get());
-        for (int j = 0; j < active; ++j) {
-            require(tokens[j] >= 0 && tokens[j] < c.text_vocab, "unexpected token id");
-            const auto *raw = static_cast<const uint8_t *>(vocab->data) + tokens[j] * vocab->nb[1];
-            auto *x = step->embeddings() + j * c.text_hidden;
-            if (vocab->type == GGML_TYPE_F32)
-                std::memcpy(x, raw, c.text_hidden * sizeof(float));
-            else
-                traits->to_float(raw, x, c.text_hidden);
-        }
+        embed(*step, tokens.data());
         auto *next = step->run(offsets.data(), false);
         for (int j = 0; j < active; ++j) {
             ++offsets[j];
             tokens[j] = next[j];
         }
     }
+    void embed(Graph &graph, const int32_t *tokens) {
+        for (int j = 0; j < graph.rows; ++j) {
+            require(tokens[j] >= 0 && tokens[j] < c.text_vocab, "unexpected token id");
+            const auto *raw = static_cast<const uint8_t *>(vocab->data) + tokens[j] * vocab->nb[1];
+            auto *x = graph.embeddings() + j * c.text_hidden;
+            if (vocab->type == GGML_TYPE_F32)
+                std::memcpy(x, raw, c.text_hidden * sizeof(float));
+            else
+                traits->to_float(raw, x, c.text_hidden);
+        }
+    }
+    bool verifying() const { return bool(verify); }
+    // Copy only the confirmed prefix back to each lane. Rows after the first
+    // mismatch are left beyond its causal limit and overwritten on reuse.
+    void advance(std::vector<int32_t> &tokens, Draft *drafts) {
+        auto &layout = verify->layout;
+        layout.active = int(tokens.size());
+        int rows = 0, needed = 0;
+        std::array<int32_t, gqa::Layout::max_rows> input;
+        for (int lane = 0; lane < layout.active; ++lane) {
+            auto &d = drafts[lane];
+            int budget = gqa::Layout::max_rows - rows - (layout.active - lane);
+            d.count = std::min({d.count, limit - offsets[lane] - 1, budget});
+            require(d.count >= 0, "verification KV limit exceeded");
+            needed = std::max(needed, offsets[lane] + 1 + d.count);
+            layout.begin[lane] = rows;
+            input[rows++] = tokens[lane];
+            for (int i = 0; i < d.count; ++i)
+                input[rows++] = d.ids[i];
+            std::fill(layout.owner.begin() + layout.begin[lane], layout.owner.begin() + rows, lane);
+        }
+        layout.begin[layout.active] = rows;
+        groups += layout.active;
+        checked += rows;
+        if (needed > cache->capacity) {
+            // The graphs embed both the old strides and the old KV views.
+            for (auto &entry : graphs) {
+                entry.graph.reset();
+                entry.memory.reset();
+            }
+            cache->expand(layout, offsets.data());
+        }
+        auto &entry = graphs.at(rows);
+        if (!entry.graph) {
+            entry.memory = scratch();
+            entry.graph = std::make_unique<Graph>(w, *cache, entry.memory.get(), rows, cache->capacity,
+                                                  false, 0, true, nullptr, nullptr, verify.get());
+        }
+        embed(*entry.graph, input.data());
+        const auto *next = entry.graph->run(offsets.data(), false, &layout);
+        for (int lane = 0; lane < layout.active; ++lane) {
+            Draft &d = drafts[lane];
+            const auto *predictions = next + layout.begin[lane];
+            proposed += d.count;
+            d.count = d.accepted(predictions);
+            accepted += d.count;
+            offsets[lane] += 1 + d.count;
+            tokens[lane] = predictions[d.count];
+        }
+    }
     void report_gqa() const {
+        if (verify) {
+            std::fprintf(stderr, "VERIFY groups=%llu rows=%llu proposed=%llu accepted=%llu shared=%d\n",
+                         (unsigned long long)groups, (unsigned long long)checked, (unsigned long long)proposed,
+                         (unsigned long long)accepted, int(verify->layout.share));
+            std::fprintf(stderr, "PAIRED_GQA pairs=%llu\n", (unsigned long long)verify->layout.pairs.load());
+            return;
+        }
         if (compact)
             std::fprintf(stderr, "VNNI_GQA pairs=%llu prompt_pairs=%llu\n",
                          static_cast<unsigned long long>(compact->count()),

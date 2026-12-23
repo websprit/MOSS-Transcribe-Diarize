@@ -9,7 +9,16 @@ import sys
 from pathlib import Path
 
 from review import review
-from run import SCHEDULES, add_attention_args, add_chunk_arg, add_decode_args, positive
+from run import (
+    SCHEDULES,
+    add_attention_args,
+    add_chunk_arg,
+    add_decode_args,
+    add_draft_args,
+    check_draft_args,
+    draft_flags,
+    positive,
+)
 from sweep import parse_config
 
 HERE = Path(__file__).resolve().parent
@@ -50,7 +59,7 @@ def is_hour_trial(result):
     )
     return (
         result["environment"] == "x86_8_logical"
-        and result["target_minutes_per_hour"] == 15
+        and result["target_minutes_per_hour"] in (3.5, 15)
         and result["full_3600s_with_speakers"]
         and result["allowed_cpus"] == 8
         and (result["quota_cpus"] is None or result["quota_cpus"] >= 8)
@@ -91,9 +100,9 @@ def run(args, binary, model, backend):
     if backend == "amx" and os.environ.get("MOSS_TRANSLATED_TEST") == "1":
         raise ValueError("AMX measurements require a native Linux host")
 
-    def verify(program, flag, name, *markers):
+    def verify(program, flag, name, *markers, extra=()):
         test = subprocess.run(
-            [str(binary / program), flag],
+            [str(binary / program), flag, *extra],
             capture_output=True,
             text=True,
             check=False,
@@ -101,9 +110,13 @@ def run(args, binary, model, backend):
         print(test.stdout, end="", flush=True)
         if test.returncode or not all(m in test.stdout for m in markers):
             raise RuntimeError(f"{name} verification failed. " + test.stderr[-500:])
+        return test.stderr
 
     if args.paired_gqa:
-        verify("moss-check-gqa", "--full", "Paired GQA", "GQA_OK cases=24 values=196608 ")
+        markers = ["GQA_OK cases=24 values=196608 "]
+        if args.format_draft:
+            markers.append("VERIFY_GQA_OK exact=1")
+        verify("moss-check-gqa", "--full", "Paired GQA", *markers)
     if args.vnni_gqa:
         verify(
             "moss-check-gqa",
@@ -113,13 +126,22 @@ def run(args, binary, model, backend):
         )
     if args.vnni_decode:
         verify(
-            "moss-kernel-bench", "--check-vnni", "VNNI", "VNNI_OK cases=48 values=32640 "
+            "moss-kernel-bench", "--check-vnni", "VNNI", "VNNI_OK cases=96 values=126720 "
         )
     if args.simd_gelu:
         verify("moss-kernel-bench", "--check-gelu", "SIMD GELU", "GELU_OK values=262144 ")
+    if args.simd_mel:
+        log = verify(
+            "moss-transcribe", "--check-mel", "SIMD Mel", "MEL_OK cases=2 values=480000 exact=1",
+            extra=[str(model / "mixed.gguf")],
+        )
+        if log.splitlines().count("SIMD_MEL frames=3000") != 2:
+            raise RuntimeError("Missing SIMD Mel execution evidence")
     if any(m != "baseline" for m in modes):
         expected = "simulation" if backend == "simulate" else "hardware"
         markers = [f"AMX_OK engine={expected} "]
+        if args.amx_attn or args.amx_prefill_attn or "attn-only" in modes:
+            markers.append("AMX_SOFTMAX_OK cases=39 exact=1")
         if args.amx_prefill_attn:
             markers.append(f"AMX_CAUSAL_OK engine={expected} cases=12 ")
         verify("moss-check-amx", "--full", "AMX", *markers)
@@ -143,6 +165,8 @@ def run(args, binary, model, backend):
         "1",
         "--repeats",
         str(args.repeats),
+        "--target-min",
+        str(args.target_min),
         "--repack",
         "--chunk-sec",
         str(args.chunk_sec),
@@ -163,6 +187,8 @@ def run(args, binary, model, backend):
         command.extend(["--textgrid", str(reference)])
     if sys.platform.startswith("linux") and not args.no_pin:
         command.extend(["--pin", "--smt"])
+        if args.spread_smt:
+            command.append("--spread-smt")
     if args.head_attn:
         command.append("--head-attn")
     if args.static_kv:
@@ -173,6 +199,7 @@ def run(args, binary, model, backend):
         command.append("--vnni-gqa")
     if args.vnni_decode:
         command.append("--vnni-decode")
+    command.extend(draft_flags(args))
     if args.simd_gelu:
         command.append("--simd-gelu")
     for workers, threads, slots in configs:
@@ -190,10 +217,13 @@ def run(args, binary, model, backend):
                 options.append("--amx-prefill-attn")
             subprocess.run([*command, "--out", str(out), *options], check=True)
             for report in review(out, index):
-                check = None
-                if is_hour_trial(report):
-                    check = report["max_s"] <= 900
-                row = {"mode": mode, "hour_within_900s": check, **report}
+                eligible = is_hour_trial(report)
+                row = {
+                    "mode": mode,
+                    "hour_within_900s": report["max_s"] <= 900 if eligible else None,
+                    "hour_within_210s": report["max_s"] <= 210 if eligible else None,
+                    **report,
+                }
                 if writer is None:
                     writer = csv.DictWriter(dest, fieldnames=list(row))
                     writer.writeheader()
@@ -206,8 +236,10 @@ def run(args, binary, model, backend):
                     row["median_s"],
                     "max_s",
                     row["max_s"],
+                    "hour_within_210s",
+                    row["hour_within_210s"],
                     "hour_within_900s",
-                    check,
+                    row["hour_within_900s"],
                     "cpcer",
                     row["max_cpcer"],
                     "der",
@@ -233,8 +265,8 @@ def main(bundle=None):
     )
     parser.add_argument(
         "--preset",
-        choices=("xeon-8-meeting", "xeon-8-fast", "xeon-8-f16"),
-        help="8-vCPU AMX, 120 s windows. The meeting preset links recurring voices automatically.",
+        choices=("xeon-8-meeting", "xeon-8-draft", "xeon-8-fast", "xeon-8-f16"),
+        help="8-vCPU AMX, 120 s windows. Meeting and draft presets link recurring voices automatically.",
     )
     parser.add_argument(
         "--mode",
@@ -268,9 +300,12 @@ def main(bundle=None):
     parser.add_argument("--kv", choices=("f16", "q8"), default="f16")
     parser.add_argument("--static-kv", action="store_true")
     add_decode_args(parser)
+    add_draft_args(parser)
+    parser.set_defaults(huge_kv=None)
     add_attention_args(parser)
     parser.add_argument("--schedule", choices=SCHEDULES)
     parser.add_argument("--repeats", type=int, default=1)
+    parser.add_argument("--target-min", type=float, choices=(3.5, 15), help="Wall minutes per hour of audio")
     attention = parser.add_mutually_exclusive_group()
     attention.add_argument("--head-attn", action="store_true")
     attention.add_argument(
@@ -279,8 +314,20 @@ def main(bundle=None):
         help="Also run BF16 attention for non-baseline modes",
     )
     parser.add_argument("--no-pin", action="store_true")
+    parser.add_argument(
+        "--spread-smt", action=argparse.BooleanOptionalAction,
+        help="With CPU pinning, prefer one logical sibling per worker on each core",
+    )
     args = parser.parse_args()
-    meeting = args.preset == "xeon-8-meeting"
+    draft = args.preset == "xeon-8-draft"
+    meeting = args.preset == "xeon-8-meeting" or draft
+    if args.huge_kv is None:
+        args.huge_kv = draft
+    if args.spread_smt is None:
+        args.spread_smt = draft and not args.no_pin
+    if args.no_pin and args.spread_smt:
+        parser.error("--spread-smt requires CPU pinning")
+    args.target_min = args.target_min or (3.5 if draft else 15)
     args.link = args.link or ("recurrent" if meeting else "offline")
     args.group_chunks = args.group_chunks or (120 if meeting else 30)
     if args.preset:
@@ -294,14 +341,18 @@ def main(bundle=None):
         args.mode = ["int8-bf16" if fast else "int8-int8"]
         args.config = [(2, 4, 16 if fast or meeting else 8)]
         args.static_kv = args.static_kv or meeting
+        if draft:
+            args.format_draft = args.format_draft or "time"
+            args.simd_mel = True
         args.amx_attn = args.amx_prefill_attn = args.simd_gelu = True
         args.paired_gqa = args.vnni_decode = True
         args.vnni_gqa = fast
         args.prefill = args.prefill or (1024 if fast or meeting else 512)
-        args.schedule = args.schedule or "activity"
+        args.schedule = args.schedule or ("balanced" if draft else "activity")
     else:
         args.prefill = args.prefill or 512
         args.schedule = args.schedule or "contiguous"
+    check_draft_args(parser, args)
     if args.vnni_gqa and not args.paired_gqa:
         parser.error("--vnni-gqa requires --paired-gqa")
     if args.paired_gqa and args.kv != "f16":

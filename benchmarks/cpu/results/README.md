@@ -2,9 +2,27 @@
 
 [报告与结论](../../../docs/cpu-performance.md) · [命令和复现](../README.md) · [Linux 验收](../linux.md)
 
-这里保留测量值、输入校验值、校验计数及公开来源。无录音、转写正文、声纹向量或主机地址。自测日期为 2026-12-22。云机、Apple CPU 和转译环境分别记录。时间单位由字段末尾的 `_s` 或 `_ms` 指定，内存为 MiB。评分用百分数，降幅用百分点。资料中的 `2x4x4` 依次是进程数、每进程推理线程数、每进程同时解码的窗口数。
+这里保留测量值、输入校验值、校验计数及公开来源。无录音、转写正文、声纹向量或主机地址。本页的 Xeon 测试包括首轮选窗和后续解码优化。云机、Apple CPU 和转译环境分别记录。时间单位由字段末尾的 `_s` 或 `_ms` 指定，内存为 MiB。评分用百分数，降幅用百分点。资料中的 `2x4x4` 依次是进程数、每进程推理线程数、每进程同时解码的窗口数。
 
 ## 公开版 AMX
+
+[逐词元复核与 210 秒计时](xeon-s01-draft.csv)只收录公开的 MS-Bench S01 前一小时。每行是一轮完整转写，`phase` 区分开发实验、原版可执行文件和发布构建。实验行使用过不同的开发版本，不能将不同标签当作同一配置的多次复测。用 `experiment=xeon-8-draft` 读取发布预设的重复成绩。`xeon-8-meeting` 是同一构建上的逐步对照。
+
+- `cpu_lists` 用加号连接单个进程的逻辑 CPU，用竖线分开多个进程。四线程对照只改变识别进程的线程数和绑核，声纹阶段仍用 8 个单线程任务。没有修改系统 SMT。
+- `prompt_kv` 指增量解码访问的已预填充历史。`k16-v8` 和 `k8-channel-v16` 分别是只量化值或只按通道量化键的开发实验。两者都未通过质量检查。发布预设保留 F16。`huge_hint` 表示向 Linux 请求透明大页，实际页大小由内核决定。
+- `steps` 是各识别进程的解码轮数之和。`groups` 是各轮活跃窗口数之和。`verified_rows` 是实际计算的总行数，包含被否决的候选。`hit_pct` 是接受的候选数除以提出的候选数。`encoder_calls` 和 `prefill_calls` 统计 AMX 投影，增量阶段列出 `vnni_rows` 与 `gqa_pairs`。
+- `token_changed_windows` 将各窗原始序列与逐步解码的记录逐一比较。未留存 token 的轮次留空。窗口顺序与录音一致，`raw_tokens_sha256` 是嵌套整数列表按紧凑 JSON 序列化后的摘要，`segments_sha256` 还包括最终时间和说话人。原始序列与转写正文只在本地复核。
+- `outer_wall_s` 包含模型加载、转写、说话人匹配和结果写盘。`within_210s` 逐行列出时间是否达标，验收取同一发布预设的最慢一轮。只为单轮执行的发布命令记录 `compare_command_s`，另含启动前检查和汇总。多轮命令共享这些开销，表中不做均摊。
+- `kv_initial_stride` 与 `kv_reserved_stride` 分别表示相邻 KV 头初始和预留的词元间距。`kv_expansion_workers` 统计实际扩展间距的进程数。`forced_growth` 是验证搬移逻辑的开发构建。缩短初始间距保留原有生成上限。
+- `early_rules` 是最初的格式草稿规则，`kernel_probe` 含分项计时开销。`combined_10`、`combined_12` 和 `generic_12` 的数字是 VNNI 投影一次处理的最大行数。`query_k16_v48` 系列的 16 和 48 分别指键和值在时间轴上的分块长度。两者均保留 F16 精度。
+- `quality_maintained` 要求普通文字错误、按人拼接错误和 DER 均不高于首轮选窗的第 9 组，人数正确且参考说话人与不同的输出编号互为时间交集最大者，并通过 `timing_integrity` 的分段与时间边界检查。`same_segments_and_anomalies` 单独核对分段和时间修正是否完全相同。只有保存了词元的运行才能进一步检查原始序列。
+- `parallel_amx_setup` 在加载时并行准备各层 AMX 投影权重。`parallel_all_setup` 也并行准备 VNNI 解码投影。`parallel_setup_voice` 在 `parallel_amx_setup` 的基础上，等首个进程结束就提取它所负责各窗的声纹，在两个进程都结束后按时间顺序匹配。该实验的 `speaker_merge_s` 只计识别结束后剩余的声纹和合并耗时。
+
+`early_voice_windows` 记录提前提取声纹的窗口数。对启用这项重叠执行的发布轮次，`speaker_merge_s` 也只计识别结束后剩余的时间。比较整场用时请用 `outer_wall_s`。
+
+`on_demand_repack` 在 `parallel_all_setup` 的基础上推迟备用布局的写入。`packed_matrices` 统计所有识别进程为 ggml 重排的矩阵数，其中 `late_packed_matrices` 是遇到不足 16 行的预填充块时才重排的数量。AMX 与 VNNI 各自的权重布局和调用计数单独记录。
+
+## 首轮选窗与早期实验
 
 - [自动识别人数的十轮对照](xeon-s01-auto.csv)均使用同一小时的公开录音。推理时不给定人数，结束后用人工标注核对。`count_matches` 要求文件和标注区间的输出人数都正确。`timing_integrity` 检查窗口、时间戳和发言映射。两项同时通过，且参考说话人经一对一匹配均有时间交集，才有资格参加排序（`eligible`），`selected` 标记依次按转写、按人拼接、分离错误和耗时选出的结果。`cli_sha256` 标识本轮实际使用的可执行文件。`output_group` 仅在同一张表内比较。
 - `amx_engine` 来自每个进程上报的硬件计数。`encoder_calls` 和 `prefill_calls` 是两阶段所有进程的投影调用次数。`amx_attention_heads` 与 `amx_prefill_attention_rows` 记录实际处理的编码注意力头和因果预填充查询行。解码阶段逐个非 EOS 词元校验 113 行 VNNI 投影和 224 对注意力查询。`vnni_gqa_pairs` 是 `gqa_pairs` 中使用 INT8 KV 的子集。

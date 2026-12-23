@@ -10,6 +10,13 @@ target_link_libraries(moss-check-amx PRIVATE ggml)
 add_executable(moss-check-gqa EXCLUDE_FROM_ALL test_gqa.cpp)
 target_include_directories(moss-check-gqa PRIVATE src)
 target_link_libraries(moss-check-gqa PRIVATE ggml)
+# Match the AVX-512 reduction used by this pinned ggml and compiler.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND (GGML_AVX512 OR (GGML_NATIVE AND MTD_NATIVE_AMX)))
+  foreach(target moss-transcribe-cli moss-kernel-bench moss-check-amx)
+    target_include_directories(${target} PRIVATE third_party/ggml/src)
+    target_compile_definitions(${target} PRIVATE MTD_GGML_AVX512=1)
+  endforeach()
+endif()
 option(MTD_AMX_SIMULATE "Functional tile simulation without Intel AMX instructions" OFF)
 if(MTD_AMX_SIMULATE)
   if(GGML_AMX_TILE)
@@ -48,4 +55,9 @@ if(MTD_NATIVE_AMX)
   endif()
   set_property(SOURCE src/cli.cpp cpu_kernel.cpp test_amx.cpp test_gqa.cpp APPEND PROPERTY
     COMPILE_OPTIONS -mavx512bf16 -mamx-tile -mamx-bf16 -mamx-int8)
+endif()
+
+# The scalar front end rounds its FP64 multiplies before the additions.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU" AND (GGML_AVX512_VNNI OR MTD_NATIVE_AMX))
+  set_property(SOURCE src/mel.cpp APPEND PROPERTY COMPILE_OPTIONS -mavx512f -ffp-contract=off)
 endif()

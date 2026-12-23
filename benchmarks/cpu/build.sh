@@ -35,6 +35,7 @@ fetch_archive "$ggrepo" "$ggml" "$work/source/third_party/ggml" \
 (
   cd "$work/source"
   patch -p1 -f < "$here/converter.patch"
+  patch -p1 -f < "$here/mel.patch"
   cp "$here/model_config.py" scripts/
   cp "$here/kernel.cpp" cpu_kernel.cpp
   cp "$here"/{encoder_*,amx_*,cpu_*}.hpp src/

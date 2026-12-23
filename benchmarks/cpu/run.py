@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import itertools
 import json
 import math
 import os
@@ -18,7 +19,7 @@ from pathlib import Path
 
 SR = 16_000
 DEFAULT_CHUNK_SECONDS = 120
-SCHEDULES = ("contiguous", "interleave", "activity")
+SCHEDULES = ("contiguous", "interleave", "activity", "balanced")
 RESULT = re.compile(
     r"CPU_RESULT chunk=(\d+) eos=(\d+) generated=(\d+) enc=([\d.]+)ms prefill=([\d.]+)ms"
 )
@@ -41,7 +42,7 @@ def frame_windows(frames, chunk_seconds):
     return [(start, min(start + size, frames)) for start in range(0, frames, size)]
 
 
-def activity_order(wav, windows, size, lanes):
+def activity_order(wav, windows, size, lanes, *, balance=False):
     """Estimate relative work from 20 ms PCM energies. Never remove any audio."""
     # A short final window must remain last in its CLI input. A middle
     # partial window would shift every subsequent fixed-size boundary.
@@ -65,6 +66,22 @@ def activity_order(wav, windows, size, lanes):
     low, high = np.percentile(energy, [10, 95], axis=1)
     cutoff = np.maximum(np.percentile(energy, 10) + 3, np.minimum(low + 8, high - 6))
     active = (energy > cutoff[:, None]).sum(axis=1)
+    if balance and lanes == 2 and full < len(windows) and len(windows) % lanes == 0:
+        # With equally many windows, the worker getting the tail has less
+        # audio. Assume the tail has average activity density. Change the
+        # order only if that gap exceeds all the full-window deviations
+        # combined. Otherwise keep the normal alternating assignment.
+        fraction = (windows[-1][1] - windows[-1][0]) / size
+        mean = float(active.mean())
+        if (1 - fraction) * mean > np.abs(active - mean).sum():
+            # Rank sustained speech in 100 ms intervals and place the
+            # busiest full windows on the worker with the short tail.
+            voiced = (energy > cutoff[:, None]).reshape(full, -1, 5).any(axis=2).sum(axis=1)
+            rank = sorted(range(full), key=lambda i: -int(voiced[i]))
+            mid = full // 2
+            short = [windows[i] for i in rank[:mid]] + windows[full:]
+            long = [windows[i] for i in rank[mid:]]
+            return [w for pair in zip(long, short, strict=True) for w in pair]
     order = sorted(range(full), key=lambda i: -int(active[i]))
     # Assign high-activity windows first, reversing every other pass to
     # avoid giving one worker the heaviest window in every group.
@@ -80,11 +97,13 @@ def plan(frames, chunk_seconds, workers, group_chunks, schedule="contiguous", wa
     lanes = min(count, workers)
     if not lanes:
         raise ValueError("Empty input")
-    if schedule == "activity":
-        windows = activity_order(wav, windows, chunk_seconds * SR, lanes)
+    if schedule in ("activity", "balanced"):
+        windows = activity_order(
+            wav, windows, chunk_seconds * SR, lanes, balance=schedule == "balanced"
+        )
     groups = []
     for i in range(lanes):
-        if schedule in ("interleave", "activity"):
+        if schedule in ("interleave", "activity", "balanced"):
             lane = windows[i::lanes]
         elif schedule == "contiguous":
             lane = windows[count * i // lanes : count * (i + 1) // lanes]
@@ -133,6 +152,100 @@ def add_decode_args(parser):
     )
 
 
+def add_draft_args(parser):
+    parser.add_argument(
+        "--format-draft", choices=("tags", "time"),
+        help="Propose delimiters and label prefixes, optionally timestamp digits. Verify with full logits.",
+    )
+    parser.add_argument(
+        "--separate-draft-kv", action="store_true",
+        help="Control experiment for --format-draft. Rescan KV separately for each candidate.",
+    )
+    parser.add_argument(
+        "--huge-kv", action=argparse.BooleanOptionalAction, default=False,
+        help="Request Linux transparent huge pages for static F16 KV. May increase resident memory.",
+    )
+    parser.add_argument(
+        "--simd-mel", action="store_true",
+        help="Vectorize independent Whisper frames on AVX-512 without changing reduction order.",
+    )
+    parser.add_argument(
+        "--trace-tokens", action="store_true",
+        help="Include generated token IDs in private per-window JSON for exact comparisons.",
+    )
+
+
+def check_draft_args(parser, args):
+    if args.huge_kv and (
+        not (args.paired_gqa and args.static_kv and args.amx_prefill_attn) or args.vnni_gqa
+    ):
+        parser.error("--huge-kv requires --paired-gqa --static-kv --amx-prefill-attn without --vnni-gqa")
+    if args.separate_draft_kv and not args.format_draft:
+        parser.error("--separate-draft-kv requires --format-draft")
+    if args.format_draft and (
+        not (args.paired_gqa and args.vnni_decode and args.static_kv) or args.vnni_gqa
+    ):
+        parser.error(
+            "Verification requires --paired-gqa --vnni-decode --static-kv and excludes --vnni-gqa"
+        )
+
+
+def draft_flags(args):
+    flags = []
+    if args.format_draft:
+        flags.extend(["--format-draft", args.format_draft])
+    if args.separate_draft_kv:
+        flags.append("--separate-draft-kv")
+    if args.simd_mel:
+        flags.append("--simd-mel")
+    if args.huge_kv:
+        flags.append("--huge-kv")
+    if args.trace_tokens:
+        flags.append("--trace-tokens")
+    return flags
+
+
+def verification(log, args, generated):
+    mode = getattr(args, "format_draft", None)
+    lines = re.findall(r"^VERIFY .*$", log, re.MULTILINE)
+    if not mode:
+        if lines:
+            raise RuntimeError("Unexpected draft execution")
+        return {}
+    match = re.fullmatch(
+        r"VERIFY groups=(\d+) rows=(\d+) proposed=(\d+) accepted=(\d+) shared=(\d)",
+        lines[0] if len(lines) == 1 else "",
+    )
+    if not match:
+        raise RuntimeError("Missing verification counters")
+    groups, rows, proposed, accepted, shared = map(int, match.groups())
+    if (
+        rows != groups + proposed
+        or generated != groups + accepted
+        or not (accepted <= proposed <= 3 * groups)
+        or shared != int(not args.separate_draft_kv)
+    ):
+        raise RuntimeError("Inconsistent verification counters")
+    stride = re.findall(r"^KV_STRIDE initial=(\d+) reserved=(\d+)$", log, re.MULTILINE)
+    expansion = re.findall(r"^KV_EXPAND from=(\d+) to=(\d+)$", log, re.MULTILINE)
+    if len(stride) != int(getattr(args, "huge_kv", False)) or (expansion and expansion != stride):
+        raise RuntimeError("Unexpected verification KV stride")
+    if stride:
+        initial, reserved = map(int, stride[0])
+        if not 0 < initial <= reserved or initial % 256 or reserved % 256 or (expansion and initial == reserved):
+            raise RuntimeError("Invalid verification KV stride")
+    return {
+        "verify_groups": groups,
+        "verify_rows": rows,
+        "draft_proposed": proposed,
+        "draft_accepted": accepted,
+        "shared_draft_kv": bool(shared),
+        "kv_initial_stride": initial if stride else None,
+        "kv_reserved_stride": reserved if stride else None,
+        "kv_expanded": bool(expansion),
+    }
+
+
 def vnni_evidence(log, requested, generated):
     # Each decode graph invokes four fused projections per layer plus
     # the vocabulary. Prompt logits use the regular output projection.
@@ -153,8 +266,8 @@ def vnni_evidence(log, requested, generated):
 
 
 def gqa_evidence(log, requested, generated):
-    # Qwen3 in MOSS has 28 layers and eight KV heads. Each non-EOS token
-    # is fed back exactly once, including the one which next predicts EOS.
+    # Qwen3 in MOSS has 28 layers and eight KV heads. Count every evaluated
+    # row, including rejected proposals and the row that predicts EOS.
     counts = re.findall(r"^PAIRED_GQA pairs=(\d+)$", log, re.MULTILINE)
     expected = generated * 28 * 8
     if counts != ([str(expected)] if requested else []):
@@ -200,6 +313,7 @@ def add_attention_args(parser):
 
 def add_tile_args(parser):
     add_decode_args(parser)
+    add_draft_args(parser)
     add_attention_args(parser)
     parser.add_argument(
         "--amx-attn",
@@ -220,6 +334,7 @@ def add_tile_args(parser):
 
 
 def check_tile_args(parser, args):
+    check_draft_args(parser, args)
     if args.vnni_gqa and not args.paired_gqa:
         parser.error("--vnni-gqa requires --paired-gqa")
     if args.paired_gqa and args.kv != "f16":
@@ -278,6 +393,9 @@ def tile_evidence(log, args):
 
 
 def attention_evidence(log, args, engine, intervals, whisper_heads):
+    mel_clips = whisper_heads // (24 * 16) if getattr(args, "simd_mel", False) else 0
+    if re.findall(r"^SIMD_MEL.*$", log, re.MULTILINE) != ["SIMD_MEL frames=3000"] * mel_clips:
+        raise RuntimeError("Unexpected number of SIMD Mel frames")
     gelu_rows = whisper_heads // 16 * 1500 if args.simd_gelu else 0
     gelu = re.findall(r"^SIMD_GELU.*$", log, re.MULTILINE)
     if gelu != ([f"SIMD_GELU rows={gelu_rows}"] if args.simd_gelu else []):
@@ -298,11 +416,32 @@ def attention_evidence(log, args, engine, intervals, whisper_heads):
     if causal != expected:
         raise RuntimeError("AMX prefill attention did not cover the requested prompts")
     return {
+        "simd_mel_frames": mel_clips * 3000,
         "simd_gelu_rows": gelu_rows,
         "amx_prefill_attention_heads": heads,
         "amx_prefill_attention_rows": rows,
         "amx_prefill_prompt_lengths": prompts,
     }
+
+
+def repack_counts(log, args):
+    layout = "AMX" if args.amx else "CPU_REPACK"
+    repack = re.search(layout + r" matrices=(\d+)", log)
+    matrices = int(repack[1]) if repack else 0
+    late = re.findall(r"^REPACK_FALLBACK .*$", log, re.MULTILINE)
+    if not late:
+        return matrices, 0
+    match = re.fullmatch(r"REPACK_FALLBACK matrices=([1-9]\d*)", late[0])
+    if not (
+        match and len(late) == 1 and matrices and args.repack and not args.amx
+        and args.amx_prefill and args.vnni_decode and args.format_draft
+    ):
+        raise RuntimeError("Unexpected deferred projection weights")
+    # This model has 28 layers, four fused projections per layer.
+    count = int(match[1])
+    if count > 28 * 4:
+        raise RuntimeError("Too many deferred projection weights")
+    return matrices + count, count
 
 
 def parse_run(log, stdout, intervals, args):
@@ -320,9 +459,7 @@ def parse_run(log, stdout, intervals, args):
         raise RuntimeError(f"Expected CPU backend with {args.threads} threads")
     if int(slots) != args.slots or kv != {"f16": "F16", "q8": "Q8_0"}[args.kv]:
         raise RuntimeError(f"Unexpected effective slots={slots} kv={kv}")
-    layout = "AMX" if args.amx else "CPU_REPACK"
-    repack = re.search(layout + r" matrices=(\d+)", log)
-    matrices = int(repack[1]) if repack else 0
+    matrices, fallback = repack_counts(log, args)
     integer = re.search(r"INT8_ENCODER matrices=(\d+) mode=W7A8\b", log)
     enc_matrices = int(integer[1]) if integer else 0
     heads = bool(re.search(r"CPU_HEAD_ATTN heads=16 frames=\d+", log))
@@ -371,6 +508,14 @@ def parse_run(log, stdout, intervals, args):
             or abs(chunk["duration"] - duration) > 1 / SR
         ):
             raise ValueError(f"Wrong time base for chunk {i}")
+        if getattr(args, "trace_tokens", False):
+            ids = chunk.get("token_ids")
+            if not isinstance(ids, list) or len(ids) != int(count) or any(
+                type(token) is not int or token < 0 for token in ids
+            ):
+                raise RuntimeError("Invalid or missing generated token trace")
+        elif "token_ids" in chunk:
+            raise RuntimeError("Unexpected token trace without --trace-tokens")
         if not int(eos):
             raise RuntimeError(
                 f"Hit generation limit at {begin / SR}s. Use smaller chunks or raise --max-new."
@@ -386,21 +531,31 @@ def parse_run(log, stdout, intervals, args):
     if not summary and any(ch["generated"] for ch in chunks):
         raise RuntimeError("Missing decode timing")
     generated = sum(ch["generated"] for ch in chunks)
+    detail = verification(log, args, generated)
+    hints = re.findall(r"^KV_HUGEPAGE advised_bytes=(\d+)$", log, re.MULTILINE)
+    if len(hints) != int(getattr(args, "huge_kv", False)):
+        raise RuntimeError("Unexpected KV huge page hint count")
+    evaluated = detail.get("verify_rows", generated)
+    steps = re.findall(r"^PROFILE_BATCH_SUMMARY decode_steps=(\d+) ", log, re.MULTILINE)
     stats = {
+        **detail,
+        "decode_steps": int(steps[0]) if len(steps) == 1 else None,
         "start": intervals[0][0] / SR,
         "duration": sum(end - begin for begin, end in intervals) / SR,
         "input_offsets_s": [begin / SR for begin, _ in intervals],
         "slots": int(slots),
+        "kv_advised_bytes": int(hints[0]) if hints else None,
         "kv": kv,
         "packed_matrices": matrices,
+        "late_packed_matrices": fallback,
         "int8_encoder_matrices": enc_matrices,
         "amx_stages": tile_evidence(log, args),
         "amx_attention_heads": head_count if args.amx_attn else 0,
         **attention_evidence(log, args, expected_engine, intervals, head_count),
         "head_attn": heads,
-        "gqa_pairs": gqa_evidence(log, args.paired_gqa, generated),
+        "gqa_pairs": gqa_evidence(log, args.paired_gqa, evaluated),
         **compact_evidence(log, args.vnni_gqa, generated, expected),
-        "vnni_rows": vnni_evidence(log, args.vnni_decode, generated),
+        "vnni_rows": vnni_evidence(log, args.vnni_decode, evaluated),
         "mean_active_slots": float(summary[1]) if summary else 0,
         "decode_s": float(summary[2]) / 1000 if summary else 0,
     }
@@ -412,7 +567,7 @@ def worker_input(src, dest, intervals, total_frames):
     if (
         intervals[0][0] == 0
         and intervals[-1][1] == total_frames
-        and all(a[1] == b[0] for a, b in zip(intervals, intervals[1:]))
+        and all(a[1] == b[0] for a, b in itertools.pairwise(intervals))
     ):
         return src
     copy_windows(src, dest, intervals)
@@ -431,13 +586,18 @@ def worker(lane, groups, total_frames, args, tmp):
         MTD_CPU_HEAD_ATTN=str(int(args.head_attn)),
         MTD_AMX_ATTN=str(int(args.amx_attn)),
         MTD_AMX_PREFILL_ATTN=str(int(args.amx_prefill_attn)),
+        MTD_SIMD_MEL=str(int(args.simd_mel)),
         MTD_SIMD_GELU=str(int(args.simd_gelu)),
         MTD_CPU_PROFILE="1",
         MTD_CPU_PROMPT_LIMIT=str(128 + 14 * args.chunk_sec),
         MTD_STATIC_KV=str(int(args.static_kv)),
+        MTD_HUGE_KV=str(int(args.huge_kv)),
         MTD_PAIRED_GQA=str(int(args.paired_gqa)),
         MTD_VNNI_GQA=str(int(args.vnni_gqa)),
         MTD_VNNI_DECODE=str(int(args.vnni_decode)),
+        MTD_FORMAT_DRAFT=str({None: 0, "tags": 1, "time": 2}[args.format_draft]),
+        MTD_SEPARATE_DRAFT_KV=str(int(args.separate_draft_kv)),
+        MTD_TRACE_TOKENS=str(int(args.trace_tokens)),
         MTD_PREFILL_CHUNK=str(args.prefill),
         MTD_WHISPER_BWIN=str(args.bwin),
         OMP_NUM_THREADS=str(args.threads),
@@ -546,32 +706,64 @@ def transcribe(args):
     groups = plan(
         frames, args.chunk_sec, args.workers, args.group_chunks, args.schedule, args.wav
     )
+
+    def open_cam():
+        from speaker import CamPlus
+
+        return CamPlus(args.cam, args.cam_threads)
+
     if args.logs:
         args.logs.mkdir(exist_ok=True, parents=True)
     with (
         tempfile.TemporaryDirectory(prefix="moss-cpu-") as tmp,
         concurrent.futures.ThreadPoolExecutor(max_workers=len(groups)) as pool,
     ):
-        jobs = [
-            pool.submit(worker, lane, group, frames, args, Path(tmp))
-            for lane, group in enumerate(groups)
-        ]
-        results = [result for job in jobs for result in job.result()]
+        def recognize(lane, group):
+            result = worker(lane, group, frames, args, Path(tmp))
+            return result, time.perf_counter()
+
+        jobs = [pool.submit(recognize, i, g) for i, g in enumerate(groups)]
+        prepared = {}
+        cam = None
+        if (
+            args.cam
+            and args.format_draft
+            and len(jobs) == 2
+            and args.cam_workers >= 2
+            and args.cam_threads == 1
+        ):
+            cam = open_cam()
+            ready, live = concurrent.futures.wait(
+                jobs, return_when=concurrent.futures.FIRST_COMPLETED
+            )
+            if live:
+                early, _ = next(iter(ready)).result()
+                batch = [chunk for windows, _ in early for chunk in windows]
+                # Reuse at most the threads released by the first ASR lane.
+                workers = min(args.cam_workers // 2, args.threads)
+                vectors = cam.extract_windows(args.wav, batch, workers)
+                prepared = {
+                    c["offset"]: v for c, v in zip(batch, vectors, strict=True)
+                }
+        finished = [job.result() for job in jobs]
+    results = [item for lane, _ in finished for item in lane]
     chunks = sorted(
         (c for group, _ in results for c in group), key=lambda c: c["offset"]
     )
-    asr_end = time.perf_counter()
+    # Report only speaker work on the critical path after the last ASR job.
+    asr_end = max(t for _, t in finished) if prepared else time.perf_counter()
     links = None
     if args.cam:
-        from speaker import CamPlus
-
-        links = CamPlus(args.cam, args.cam_threads).link(
+        if cam is None:
+            cam = open_cam()
+        links = cam.link(
             args.wav,
             chunks,
             args.link,
             args.similarity,
             args.min_seconds,
             args.cam_workers,
+            prepared=prepared,
         )
     anomalies = []
     segments, warnings = merge(chunks, links, anomalies)
@@ -590,9 +782,13 @@ def transcribe(args):
         "slots": args.slots,
         "kv": args.kv,
         "static_kv": args.static_kv,
+        "huge_kv": args.huge_kv,
         "paired_gqa": args.paired_gqa,
         "vnni_gqa": args.vnni_gqa,
         "vnni_decode": args.vnni_decode,
+        "format_draft": args.format_draft,
+        "separate_draft_kv": args.separate_draft_kv,
+        "trace_tokens": args.trace_tokens,
         "group_chunks": args.group_chunks,
         "max_new": args.max_new,
         "repack": args.repack,
@@ -601,6 +797,7 @@ def transcribe(args):
         "amx_prefill": args.amx_prefill,
         "amx_attn": args.amx_attn,
         "amx_prefill_attn": args.amx_prefill_attn,
+        "simd_mel": args.simd_mel,
         "simd_gelu": args.simd_gelu,
         "simulate_amx": args.simulate_amx,
         "int8_encoder": args.int8_encoder,
@@ -623,6 +820,7 @@ def transcribe(args):
         if args.cam and args.link != "online"
         else None,
         "audio_s": duration,
+        "early_voice_windows": len(prepared),
         "asr_wall_s": round(asr_end - start, 4),
         "link_and_merge_s": round(end - asr_end, 4),
         "elapsed_s": round(elapsed, 4),
@@ -666,7 +864,7 @@ def main():
         "--schedule",
         choices=SCHEDULES,
         default="contiguous",
-        help="Use adjacent, round-robin or energy-ranked windows. All cover every frame.",
+        help="Order complete windows by time or activity. Balanced also handles a short final window.",
     )
     parser.add_argument(
         "--cpu-list", action="append", help="Linux taskset list, once per worker"

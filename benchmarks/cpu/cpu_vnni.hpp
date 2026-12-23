@@ -62,8 +62,20 @@ class VnniProjection {
             }
         }
     }
-    // Keep R independent accumulator vectors in registers. Larger batches
-    // use additional groups of eight, including an exact-size tail.
+    // GCC 12 emits a separate VPBROADCASTD for each word of each row with
+    // the intrinsic alone. Use the instruction's m32bcst operand directly.
+    static inline __m512i dot_word(__m512i sum, __m512i weights, const uint32_t &x) {
+#if defined(__GNUC__) && !defined(__clang__)
+        __asm__("vpdpbusd {%2%{1to16%}, %1, %0|%0, %1, %2%{1to16%}}"
+                : "+v"(sum) : "v"(weights), "m"(x));
+        return sum;
+#else
+        return _mm512_dpbusd_epi32(sum, weights, _mm512_set1_epi32(x));
+#endif
+    }
+    // Up to twelve rows share a weight load. Each keeps its FP32 total
+    // and its current block's INT32 dot product in separate registers.
+    static constexpr int tile_rows = 12;
     template <int R> void kernel(const Input *a, float *out, int start, int stop) const {
         for (int j = start; j < stop; j++) {
             __m512 result[R];
@@ -83,8 +95,8 @@ class VnniProjection {
                     auto hi = _mm512_and_si512(_mm512_srli_epi16(u, 4), mask);
                     for (int r = 0; r < R; r++) {
                         auto &s = x[r * blocks];
-                        dot[r] = _mm512_dpbusd_epi32(dot[r], lo, _mm512_set1_epi32(s.x[l]));
-                        dot[r] = _mm512_dpbusd_epi32(dot[r], hi, _mm512_set1_epi32(s.x[l + 4]));
+                        dot[r] = dot_word(dot[r], lo, s.x[l]);
+                        dot[r] = dot_word(dot[r], hi, s.x[l + 4]);
                     }
                 }
                 auto *sc = reinterpret_cast<const __m256i *>(ws_block[b].scale);
@@ -108,14 +120,15 @@ class VnniProjection {
         int first = (n / 16) * ith / nth, last = (n / 16) * (ith + 1) / nth;
         const auto *x = static_cast<const Input *>(y->src[0]->data);
         float *out = static_cast<float *>(y->data);
-        // With more than eight active slots the next group needs the same
+        // With more than one tile the next group needs the same
         // weights. Reuse a small strip in L2 instead of streaming an entire
         // (potentially vocabulary-sized) matrix a second time.
-        const int strip = y->ne[1] > 8 ? std::max(1, int(128 * 1024 / (nb * block_bytes))) : last - first;
+        const int strip = y->ne[1] > tile_rows ? std::max(1, int(128 * 1024 / (nb * block_bytes)))
+                                               : last - first;
         for (int j = first; j < last; j += strip) {
             const int stop = std::min(last, j + strip);
-            for (int at = 0; at < y->ne[1]; at += 8) {
-                int count = std::min(8, int(y->ne[1]) - at);
+            for (int at = 0; at < y->ne[1]; at += tile_rows) {
+                int count = std::min(tile_rows, int(y->ne[1]) - at);
                 switch (count) {
 #define MTD_ROWS(r)                                                                                            \
     case r:                                                                                                    \
@@ -129,6 +142,10 @@ class VnniProjection {
                     MTD_ROWS(6);
                     MTD_ROWS(7);
                     MTD_ROWS(8);
+                    MTD_ROWS(9);
+                    MTD_ROWS(10);
+                    MTD_ROWS(11);
+                    MTD_ROWS(12);
 #undef MTD_ROWS
                 }
             }

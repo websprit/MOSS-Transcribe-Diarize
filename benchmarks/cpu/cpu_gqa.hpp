@@ -152,7 +152,12 @@ inline F fold_four(const float *q, const Half *k, size_t step) {
     F a = fold_two(q, k, step), b = fold_two(q, k + 2 * step, step);
     return _mm512_shuffle_ps(a, b, 0x44) + _mm512_shuffle_ps(a, b, 0xee);
 }
-inline void logits8(const float *q, const Half *k, size_t step, int n, float *s0, float *s1) {
+// Each half tracks one query head's maximum while scores are in registers.
+// Accumulate over all complete groups of eight, even across tile boundaries.
+// The query is a separate tensor. Its two score ranges occupy disjoint
+// sections of per-thread scratch. Keep the query in registers across keys.
+inline F logits8(const float *GGML_RESTRICT q, const Half *k, size_t step, int n,
+                 float *GGML_RESTRICT s0, float *GGML_RESTRICT s1, F peaks) {
     const auto order = _mm512_setr_epi32(0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15);
     const F scale = splat(1.0f / std::sqrt(float(dim)));
     int i = 0;
@@ -162,18 +167,36 @@ inline void logits8(const float *q, const Half *k, size_t step, int n, float *s0
         F sums = _mm512_shuffle_ps(a, b, 0x88) + _mm512_shuffle_ps(a, b, 0xdd);
         // The low half has even time steps for both heads, the high half odd.
         F scores = _mm512_permutexvar_ps(order, sums) * scale;
+        peaks = _mm512_max_ps(peaks, scores);
         _mm256_storeu_ps(s0 + i, _mm512_castps512_ps256(scores));
         _mm256_storeu_ps(s1 + i, _mm512_extractf32x8_ps(scores, 1));
     }
     if (i < n)
         logits(q, k + i * step, step, n - i, s0 + i, s1 + i);
+    return peaks;
+}
+
+inline void softmax(float *scores, int n, float *inv, F peaks) {
+    float largest[2] = {_mm512_mask_reduce_max_ps(0x00ff, peaks),
+                        _mm512_mask_reduce_max_ps(0xff00, peaks)};
+    for (int h = 0; h < 2; ++h) {
+        auto *s = scores + h * n;
+        for (int i = n - n % 8; i < n; ++i)
+            largest[h] = std::max(largest[h], s[i]);
+        inv[h] = 1.0f / float(ggml_vec_soft_max_f32(n, s, s, largest[h]));
+    }
 }
 
 // AVX-512 has enough registers for the two complete 128-wide accumulators.
 // Visit values in chronological order, then normalize as we store the result.
 inline void weighted_values(const Half *v, size_t step, int n, const float *s0, const float *s1,
-                            const float *inv, float *out) {
+                            const float *inv, float *out, bool resume = false) {
     F a[dim / width]{}, b[dim / width]{};
+    if (resume)
+        for (int j = 0; j < dim / width; ++j) {
+            a[j] = load(out + j * width);
+            b[j] = load(out + dim + j * width);
+        }
     for (int i = 0; i < n; ++i) {
         F p = splat(s0[i]), q = splat(s1[i]);
         for (int j = 0; j < dim / width; ++j) {
@@ -183,8 +206,8 @@ inline void weighted_values(const Half *v, size_t step, int n, const float *s0, 
         }
     }
     for (int j = 0; j < dim / width; ++j) {
-        store(out + j * width, a[j] * splat(inv[0]));
-        store(out + dim + j * width, b[j] * splat(inv[1]));
+        store(out + j * width, inv ? a[j] * splat(inv[0]) : a[j]);
+        store(out + dim + j * width, inv ? b[j] * splat(inv[1]) : b[j]);
     }
 }
 #endif
@@ -235,8 +258,8 @@ inline void pair(const float *q, const Half *k, const Half *v, size_t step, int 
     float *s0 = scores, *s1 = scores + n;
     float inv[2];
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
-    logits8(q, k, step, n, s0, s1);
-    softmax(scores, n, inv);
+    F peaks = logits8(q, k, step, n, s0, s1, splat(-INFINITY));
+    softmax(scores, n, inv, peaks);
     weighted_values(v, step, n, s0, s1, inv, out);
 #else
     logits(q, k, step, n, s0, s1);

@@ -13,7 +13,8 @@ import sys
 from pathlib import Path
 
 from host import choose_cores, core_groups, describe, measured
-from run import SCHEDULES, add_chunk_arg, add_tile_args, check_tile_args
+from review import token_digest
+from run import SCHEDULES, add_chunk_arg, add_tile_args, check_tile_args, draft_flags
 
 
 def parse_config(text):
@@ -67,7 +68,7 @@ def commands(args, groups):
     runs = []
     for workers, threads, slots in args.config:
         if args.pin:
-            cores = choose_cores(groups, workers, threads, args.smt)
+            cores = choose_cores(groups, workers, threads, args.smt, args.spread_smt)
         name = f"{workers}x{threads}x{slots}"
         argv = [
             sys.executable,
@@ -126,6 +127,7 @@ def commands(args, groups):
             argv.append("--vnni-gqa")
         if args.vnni_decode:
             argv.append("--vnni-decode")
+        argv.extend(draft_flags(args))
         if args.cam:
             argv += ["--cam", str(args.cam), "--link", args.link]
             argv += [
@@ -217,6 +219,11 @@ def main():
         help="With --pin, allow logical siblings when more threads than cores are requested",
     )
     p.add_argument(
+        "--spread-smt",
+        action="store_true",
+        help="Prefer one sibling per worker on each core if the topology fits",
+    )
+    p.add_argument(
         "--target-min", type=float, default=15, help="Wall minutes per hour of audio"
     )
     p.add_argument("--hourly-usd", type=float)
@@ -241,6 +248,8 @@ def main():
         p.error("Use a positive finite target")
     if args.smt and (not args.pin or args.cores):
         p.error("--smt requires --pin without an explicit --cores list")
+    if args.spread_smt and not args.smt:
+        p.error("--spread-smt requires --smt")
     if args.hourly_usd is not None and (
         not math.isfinite(args.hourly_usd) or args.hourly_usd < 0
     ):
@@ -304,6 +313,8 @@ def main():
                     meeting["segments"], sort_keys=True, separators=(",", ":")
                 ).encode()
             ).hexdigest()
+            if args.trace_tokens:
+                row["raw_tokens_sha256"] = token_digest(meeting["windows"])
             if args.textgrid:
                 from score import rates, read_reference, score
 
@@ -346,10 +357,15 @@ def main():
                 "amx_prefill": args.amx_prefill,
                 "amx_attn": args.amx_attn,
                 "amx_prefill_attn": args.amx_prefill_attn,
+                "simd_mel": args.simd_mel,
+                "huge_kv": args.huge_kv,
                 "simd_gelu": args.simd_gelu,
                 "paired_gqa": args.paired_gqa,
                 "vnni_gqa": args.vnni_gqa,
                 "vnni_decode": args.vnni_decode,
+                "format_draft": args.format_draft,
+                "separate_draft_kv": args.separate_draft_kv,
+                "trace_tokens": args.trace_tokens,
                 "group_chunks": args.group_chunks,
                 "link_mode": args.link if args.cam else None,
                 "simulate_amx": args.simulate_amx,
@@ -367,6 +383,8 @@ def main():
                 "avg_child_cpus_median": median("avg_child_cpus"),
                 "max_major_faults": max(r["major_faults"] for r in rows),
                 "unique_outputs": len({r["segments_sha256"] for r in rows}),
+                "unique_token_traces": len({r["raw_tokens_sha256"] for r in rows})
+                if args.trace_tokens else None,
                 "max_unmatched_segments": max(r["unmatched_segments"] for r in rows),
                 "min_per_audio_hour": None if simulated else round(60 * rate, 4),
                 "audio_s_per_s": None if simulated else round(1 / rate, 3),

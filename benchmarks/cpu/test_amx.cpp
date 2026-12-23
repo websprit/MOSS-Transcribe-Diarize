@@ -16,6 +16,28 @@ int main() {
 }
 #else
 using namespace mtd_cpu::tiles;
+static bool test_softmax() {
+    std::mt19937 rng(482);
+    int cases = 0;
+    for (int n : {1, 32, 33, 224, 255, 256, 257, 511, 1024, 1500, 1638, 2944, 8191}) {
+        int padded = (n + 31) / 32 * 32;
+        for (float scale : {0.f, 0.003f, 0.1f}) {
+            std::vector<float> scores(padded, -std::numeric_limits<float>::infinity());
+            for (int i = 0; i < n; ++i)
+                scores[i] = scale * (int(rng() % 4097) - 2048);
+            auto ref = scores;
+            float largest = *std::max_element(ref.begin(), ref.end());
+            double expected = ggml_vec_soft_max_f32(padded, ref.data(), ref.data(), largest);
+            double got = exp_scores(scores.data(), padded, largest);
+            if (expected != got || std::memcmp(scores.data(), ref.data(), padded * sizeof(float)))
+                return false;
+            ++cases;
+        }
+    }
+    std::printf("AMX_SOFTMAX_OK cases=%d exact=1\n", cases);
+    return true;
+}
+
 static float round_bf(float x) {
     uint32_t u;
     std::memcpy(&u, &x, 4);
@@ -259,6 +281,8 @@ int main(int argc, char **argv) {
     std::printf("AMX_CHECK engine=%s permission=ok\n", engine);
     std::fflush(stdout);
     ggml_cpu_init();
+    if (!test_softmax())
+        return 9;
     auto *ctx = ggml_init({16 * 1024 * 1024, nullptr, false});
     std::mt19937 rng(1257);
     const bool full = argc > 1;

@@ -1,6 +1,6 @@
 # Intel AMX 上的 MOSS 会议转写实验
 
-**8 vCPU Xeon 使用 120 秒窗，4 分 18 秒处理连续一小时。** [整场实测](../../docs/amx.md#xeon-连续一小时实测)包含加载完整混合量化模型、转写、时间戳、全场声纹匹配和 JSON 写盘。S01 自动得到 4 人，词错误率 39.17%，按人拼接的词错误率 40.27%，说话人分离错误率 41.17%。[十轮计时与评分](results/xeon-s01-auto.csv)
+**8 vCPU Xeon 处理连续一小时，三次中位用时 3 分 1.07 秒，最慢 182.16 秒。** [整场实测](../../docs/amx.md#xeon-连续一小时实测)使用 `xeon-8-draft` 和默认 120 秒窗，包含加载完整混合量化模型、转写、时间戳、全场声纹匹配和 JSON 写盘。S01 每次自动得到 4 人，逐窗词元和最终分段与逐步解码一致。词错误率 39.17%，按人拼接的词错误率 40.27%，说话人分离错误率 41.17%。[逐轮计时与核对](results/xeon-s01-draft.csv) · [首次十轮选窗](results/xeon-s01-auto.csv)
 
 [AMX 设计和验证](../../docs/amx.md) · [离线镜像](linux.md) · [早期实验](../../docs/cpu-performance.md) · [云机器型与报价](../../docs/cpu-cloud.md) · [结果索引](results/README.md)
 
@@ -33,21 +33,48 @@ cat "$WORK/screen/comparison.csv"
 ```bash
 python "$BENCH/prepare_audio.py" --continuous --download --raw "$WORK/raw" --out "$WORK/wav"
 python "$BENCH/benchmark.py" "$WORK" "$WORK/wav/s01-1h.wav" "$WORK/hour" \
-  --preset xeon-8-meeting --no-reference
+  --preset xeon-8-draft --no-reference
 cat "$WORK/hour/comparison.csv"
 # 仅在有人工标注时运行这一步
 python "$BENCH/choose_meeting.py" "$WORK/raw/S01.TextGrid" "$WORK/hour/int8-int8"
 ```
 
-三种预设均使用 2 进程、每进程 4 线程、120 秒窗、按活跃度调度、AMX INT8 编码投影、两段 BF16 注意力和 AVX-512 GELU、VNNI 解码投影。全场声纹由 CAM++ 离线匹配。转写结果在 `$WORK/hour/int8-int8/2x4x16-0.json`，各段的 `local_speaker` 是局部编号，`speaker` 是跨窗匹配后的编号。`profile.output_speakers` 是全场实际出现的编号总数。
+这些预设均使用 2 进程、每进程 4 线程、120 秒窗、按活跃度调度、AMX INT8 编码投影、两段 BF16 注意力和 AVX-512 GELU、VNNI 解码投影。全场声纹由 CAM++ 离线匹配。转写结果在 `$WORK/hour/int8-int8/2x4x16-0.json`，各段的 `local_speaker` 是局部编号，`speaker` 是跨窗匹配后的编号。`profile.output_speakers` 是全场实际出现的编号总数。
 
 | 预设 | 每进程槽数 | AMX 预填充投影 | 每块上限 | 解码 KV |
 |---|---:|---|---:|---|
+| `xeon-8-draft` | 16 | INT8 | 1,024 行 | F16，共享历史，批量校验格式 |
 | `xeon-8-meeting` | 16 | INT8 | 1,024 行 | F16，固定容量 |
 | `xeon-8-fast` | 16 | BF16 | 1,024 行 | INT8 |
 | `xeon-8-f16` | 8 | INT8 | 512 行 | F16 |
 
-`xeon-8-meeting` 同时打开 `--link recurrent` 和 `--static-kv`，每组最多 120 窗，推荐使用 32 GiB 级别的实例。另两种预设保留原有 `--link offline` 行为，可加 `--link recurrent` 做声纹复核。三种预设使用相同的混合量化权重，支持覆盖 `--link`、`--chunk-sec`、`--prefill` 和 `--schedule`。自定义投影或线程布局时使用显式开关。默认不启用预设。
+`xeon-8-draft` 和 `xeon-8-meeting` 同时打开 `--link recurrent` 和 `--static-kv`，每组最多 120 窗，推荐使用 32 GiB 级别的实例。另两种预设保留原有 `--link offline` 行为，可加 `--link recurrent` 做声纹复核。预设使用相同的混合量化权重，支持覆盖 `--link`、`--chunk-sec`、`--prefill` 和 `--schedule`。自定义投影或线程布局时使用显式开关。默认不启用预设。
+
+`xeon-8-draft` 会在两个识别进程中的一个先结束时，提前提取它所负责的各窗声纹。仅在 CAM++ 使用不少于两个单线程任务时启用。提取过程最多占用该进程释放的线程数，且不超过声纹任务数的一半。等所有窗口结束后，程序按原始时间顺序做一次全场匹配。输出的 `profile.early_voice_windows` 记录提前处理的窗口数，`link_and_merge_s` 只计最后一个识别进程结束后的剩余耗时。整场墙钟覆盖全部步骤。
+
+加载时各进程并行准备 AMX 和 VNNI 投影，使用该进程的线程预算，最多 4 个线程。启用格式提议、AMX 预填充、VNNI 解码和 `--repack` 时，大块预填充和增量解码各有专用的权重布局。程序先重排词表，保留 ggml 备用布局的地址空间。如果出现不足 16 行的预填充块，再一次性重排需要的语言层投影。该机制保留对短输入的支持。
+
+### 复核加速前后的原始输出
+
+在上面的工作目录用同一 WAV 运行两种配置。校验时才提供 TextGrid。下面的命令会重新启动模型四次，保留每一次输出。
+
+```bash
+python "$BENCH/benchmark.py" "$WORK" "$WORK/wav/s01-1h.wav" "$WORK/control" \
+  --preset xeon-8-meeting --no-reference --trace-tokens
+python "$BENCH/benchmark.py" "$WORK" "$WORK/wav/s01-1h.wav" "$WORK/verified" \
+  --preset xeon-8-draft --no-reference --trace-tokens --repeats 3
+python "$BENCH/choose_meeting.py" "$WORK/raw/S01.TextGrid" \
+  "$WORK/control/int8-int8" "$WORK/verified/int8-int8" --require-identical
+```
+
+`--require-identical` 核对音频 SHA-256、每窗原始 token 序列、最终片段和时间戳异常。每轮都须满足时间线完整、人数与标注相同、双方按发言重合时长互为最佳匹配。任一轮失败即返回非零退出码。只比较文本或总人数容易漏掉说话人错配。`--trace-tokens` 会把可还原语音内容的 token ID 写入本地 JSON，日常转写可省略。开启后，`sweep.py` 还会记录按原始窗口顺序计算的 `raw_tokens_sha256`，`unique_token_traces` 表示同一配置有多少种不同的原始输出。
+
+- `--format-draft time` 根据已确认的格式和时间前缀提议后续 token。每个候选都要通过完整模型的全词表贪心校验，首个分歧处采用模型预测。`tags` 只尝试分隔符与标签前缀。两者都保留 F16 KV，要求 `--static-kv --paired-gqa --vnni-decode`。`--separate-draft-kv` 用于对照实验，逐行重复扫描历史。
+- 共享历史时，同窗最多 4 行查询共用一段 F16 缓存。键按 16 个位置分块，计算分数的同时记录每个查询头的最大值。值按 48 个位置分块，按时间顺序用 FP32 累加，在每行最后一块做归一化。每一行的历史只到该行所在位置。
+- `--simd-mel` 用 AVX-512 同时计算独立的音频帧。比较程序会先将静音和随机波形的 480,000 个特征值与原标量实现逐位核对。
+- `--huge-kv` 请求 Linux 为 KV 缓冲区使用透明大页。实际页大小由系统决定，常驻内存可能增加。`xeon-8-draft` 默认发出请求，可加 `--no-huge-kv` 取消。两种方式都不修改系统配置。
+- `--spread-smt` 让两个进程分别使用每核的一个逻辑线程。比如同核线程为 0/4、1/5、2/6、3/7，两个进程分别绑定 0–3 和 4–7。先结束的进程会让出所有物理核上的同核线程。`xeon-8-draft` 默认启用。用 `benchmark.py --no-spread-smt` 可对照把同核线程放在同一进程的布局。单独运行 `sweep.py` 用 `--pin --smt --spread-smt`。实际分配从允许的 CPU 集合和 Linux 拓扑推导，物理核充足时先用独立核。
+- 统计时区分生成量和计算量。`verify_groups + draft_accepted` 为非 EOS 输出数，`verify_groups + draft_proposed` 为 `verify_rows`。每个计算行都应有 224 对注意力查询和 113 行 VNNI 投影。解码调用次数见 `decode_steps`。
 
 ### 推理后按人工标注选窗
 
@@ -83,13 +110,13 @@ cat "$WORK/hour/comparison.csv"
 
 单独验证注意力时用 `--mode baseline --mode attn-only`。两组投影都沿用 ggml，只有第二组使用 AMX BF16 注意力。再在同一组参数中加入 `--mode int8-int8 --amx-attn`，可以把整体变化分解到注意力和两个阶段的矩阵计算。`--bwin 2` 合并相邻两个 30 秒编码窗，`--static-kv` 一次性分配 KV 容量。每次改变一个选项以便归因。
 
-优先看 `max_s`、`max_cer`、`max_cpcer`、`max_der` 和窗口异常数。10 分钟输入的等比例预算是 150 秒。只有满足输入、声纹和 8 个逻辑 CPU 等检查条件的整场数据才填写 `hour_within_900s`，另需核对供应商规格、实际内存、CPU 限额和输出质量。可用同名 `.TextGrid` 或 `--textgrid` 提供参考标注。未提供标注时错误率列为空。汇总只含数值和配置，子目录中的详细 JSON 含语音内容，请妥善保存。
+优先看 `max_s`、`max_cer`、`max_cpcer`、`max_der` 和窗口异常数。10 分钟输入在 15 分钟目标下的等比例预算为 150 秒，在 3 分 30 秒目标下为 35 秒。只有满足输入、声纹和 8 个逻辑 CPU 等检查条件的整场数据才填写 `hour_within_210s` 和 `hour_within_900s`，另需核对供应商规格、实际内存、CPU 限额和输出质量。可用同名 `.TextGrid` 或 `--textgrid` 提供参考标注。未提供标注时错误率列为空。汇总只含数值和配置，子目录中的详细 JSON 含语音内容，请妥善保存。
 
 ### AVX-512 VNNI 解码
 
-可选的 `--vnni-decode` 只处理逐词元解码。它保留原始 Q4_0 的四位系数、分块尺度和 ggml 的 Q8_0 激活量化，在内存中另存一份按 16 个输出通道交错的权重。28 层各有 4 个融合投影，再加共享词表，每生成一个非 EOS 词元就应处理 113 行。运行器逐进程核对矩阵数、调用数、行数和已打包字节数。与 `--amx-encoder`、`--amx-prefill`、`--amx-attn`、`--paired-gqa` 可组合。整模型 `--amx` 和 Q8_0 词表不支持该路径。
+可选的 `--vnni-decode` 只处理逐词元解码。它保留原始 Q4_0 的四位系数、分块尺度和 ggml 的 Q8_0 激活量化，在内存中另存一份按 16 个输出通道交错的权重。28 层各有 4 个融合投影，再加共享词表，每个解码输入行要经过 113 个投影。普通逐步解码按非 EOS 词元数计算，格式验证按 `verify_rows` 计算，包含被否决的提议。运行器逐进程核对矩阵数、调用数、行数和已打包字节数。与 `--amx-encoder`、`--amx-prefill`、`--amx-attn`、`--paired-gqa` 可组合。整模型 `--amx` 和 Q8_0 词表不支持该路径。
 
-每个进程支持 1 至 16 个解码槽。`--group-chunks` 控制每次加载模型后最多处理多少个窗口，默认 30。增加槽位和每组窗口数会改变内存占用及尾部负载。16 行的解码批次也会走解码分支。用同一个配置加减 `--vnni-decode` 做对照，比较 `decode_s`、`outer_wall_s` 和输出质量。
+每个进程支持 1 至 16 个解码槽。`--group-chunks` 控制每次加载模型后最多处理多少个窗口，默认 30。增加槽位和每组窗口数会改变内存占用及尾部负载。格式验证支持每进程每批最多 32 行，仍然走解码分支。用同一个配置加减 `--vnni-decode` 做对照，比较 `decode_s`、`outer_wall_s` 和输出质量。
 
 ```bash
 "$WORK/build/moss-kernel-bench" --check-vnni
@@ -97,7 +124,7 @@ python "$BENCH/benchmark.py" "$WORK" meeting.wav "$WORK/vnni" \
   --mode int8-int8 --amx-attn --paired-gqa --vnni-decode --config 1x8x16 --group-chunks 60
 ```
 
-基准程序启用该选项时先执行数值自检。以独立反量化的双精度点积为参考，覆盖三种输入宽度、1 至 16 行、非均匀线程分区及零输入。非 AVX-512 VNNI 构建会明确拒绝此项。其余配置默认保持原计算方式。
+基准程序启用该选项时先执行数值自检。以独立反量化的双精度点积为参考，覆盖三种输入宽度、1 至 32 行、非均匀线程分区及零输入。非 AVX-512 VNNI 构建会明确拒绝此项。其余配置默认保持原计算方式。
 
 ### 解码用 INT8 KV 缓存（实验选项）
 
@@ -158,12 +185,12 @@ python "$BENCH/benchmark.py" "$WORK" "$WORK/sample/meeting.wav" "$WORK/decode-pa
 python "$BENCH/check_slots.py" "$WORK" "$WORK/sample/meeting.wav" --paired-gqa
 # AMX 真机。验证跨窗复用解码槽以及静态与动态缓存的输出
 python "$BENCH/check_slots.py" "$WORK" "$WORK/wav/s01-1h.wav" \
-  --threads 8 --amx --paired-gqa --vnni-decode --check-static-kv
+  --threads 8 --amx --paired-gqa --vnni-decode --check-static-kv --check-format-draft
 ```
 
 `--static-kv` 预留每个槽的最大上下文。通过 `--amx-prefill-attn --paired-gqa` 使用 F16 解码缓存时，预填充和逐词元注意力都只会读取已经写入的前缀。该组合的固定容量缓存省去初始化时的大块清零，未用页面不必提前驻留。使用 ggml 掩码、可扩容缓存或 INT8 解码缓存时仍保留初始化。检查脚本在两个槽内处理三个 30 秒窗，换一次相邻发言，逐次核对静态和动态分配下的完整局部片段、词元数、结束标记与注意力执行计数。
 
-`--bench 4 9` 使用 4 个线程，五组交替排序的测试每组各重复 9 次，报告组内平均耗时的中位数，单位为微秒。它只测一层的单步注意力。整场选型应比较两份 `comparison.csv`，同时检查 `median_decode_s`、输出长度、错误率和总用时。`runs[].gqa_pairs` 必须等于该进程生成的非 EOS token 数乘 224。`--kv q8` 与此选项不兼容。
+`--bench 4 9` 使用 4 个线程，五组交替排序的测试每组各重复 9 次，报告组内平均耗时的中位数，单位为微秒。它只测一层的单步注意力。整场选型应比较两份 `comparison.csv`，同时检查 `median_decode_s`、输出长度、错误率和总用时。`runs[].gqa_pairs` 必须等于该进程的计算行数乘 224。逐步解码用非 EOS token 数，格式验证用 `verify_rows`。`--kv q8` 与此选项不兼容。
 
 ## 2. 处理一条录音
 
@@ -186,8 +213,9 @@ python "$BENCH/run.py" meeting.wav --cli "$CLI" --model "$MODEL" \
 - `--cam-workers` 控制同时提取声纹的窗口数，源码默认 1。`--cam-threads` 为 ONNX 会话内部并行度，源码默认 2。镜像默认 `--cam-workers 8 --cam-threads 1`。声纹阶段在 ASR 结束后运行。使用 `--static-kv` 可以提前预留单个槽位的 KV 上限，适用于频繁扩容的密集语音。
 - `--schedule contiguous` 将原始音频分成若干连续区间，再按相同规则分窗。`--schedule interleave` 将各窗按原时间依次轮流交给进程。在聚类之前还原每一窗的绝对时间和全场次序。交替分配可能改善负载平衡，也可能导致每批最后一个槽位等待更久。编码器每次仍以 30 秒为单位处理。
 - `--schedule activity` 在计时内预读完整窗口。每 20 毫秒计算一次对数能量，根据全场和本窗的能量分位数估计活跃帧数。窗口按活跃帧数降序分配，每轮反转进程顺序，末尾不足一窗的音频仍放在最后。仅改变处理次序，不读取参考标注，不删除静音或修改采样点。依赖 NumPy。噪声、音乐和发言密度会影响估计，使用相同参数与 `interleave` 对照 `worker_gap_s` 和完整墙钟时间。
+- `--schedule balanced` 是 `xeon-8-draft` 的默认调度。两个进程分到相同窗数且最后一窗较短时，按平均活跃度估计尾窗缺少的工作量。如果估计差距大于所有完整窗活跃帧数相对均值的绝对偏差之和，就把包含较多活跃音频的完整窗分给有短尾窗的进程。排序时按 100 毫秒统计是否存在活跃帧。其他情况沿用 `activity`。调度只改变处理顺序，不能保证每场都更快。
 - `empty_chunks`、`bad_timestamps`、`dropped_segments`、`unmatched_segments` 是复核提示。越界时间裁到窗口内，无效区间被丢弃。原始时间和原文在 `timestamp_anomalies`，可据此复查。极短发言提取不到声纹时暂归 S01 并计入未匹配数。空输出可能来自静音，也可能是推理失败。请同时看最后一句和质量指标。
-- `hour_within_900s` 额外检查裁剪前的时间戳。任一轮有丢弃、未匹配或越界超过 0.25 秒，整组留空。旧结果记录了异常但缺少原始时间时也留空。0.25 秒是基准的筛查容差，允许窗口边缘的小幅偏移，不代表时间戳精度或识别质量合格。
+- `hour_within_210s` 和 `hour_within_900s` 分别判断最慢一轮是否在 3 分 30 秒和 15 分钟以内。任一轮有丢弃、未匹配或裁剪前越界超过 0.25 秒，整组留空。旧结果记录了异常但缺少原始时间时也留空。0.25 秒是基准的筛查容差，允许窗口边缘的小幅偏移，不代表时间戳精度或识别质量合格。
 - `elapsed_s` 从 WAV 检查前到合并完毕，包含进程启动、模型加载、切段及声纹，不包含外部格式转换、写最终 JSON 和参考标注评分。`peak_single_child_mib` 为最大单个子进程峰值，不能当成并发总内存。多进程的 `sum_*_s` 是进程时间合计，不可直接与墙钟时间相加。
 
 ## 3. 在候选服务器上找出最快配置
@@ -209,11 +237,11 @@ python "$BENCH/sweep.py" meeting.wav --cli "$CLI" --model "$MODEL" \
 
 每项配置的顺序为 **进程数 × 每进程线程数 × 每进程解码槽位**。该例最多用 8 个逻辑 CPU，价格换成实付每机时美元。先加 `--dry-run` 检查计划。Linux 的 `--pin` 每个物理核选一个逻辑 CPU，先按 NUMA 和 socket 排序，再用 taskset 绑核。加 `--smt` 后，按需使用同核的其他线程。若已有 CPU 划分，用 `--pin --cores 0,2,4,6` 指定实际列表，并调整线程数。macOS 去掉 `--pin --smt`。建议每个 NUMA 节点单独跑一轮。容器的允许列表可能大于 CPU 配额。
 
-`sweep.py` 以外部进程启动至 JSON 写完的时间计算成本和目标，`--target-min` 默认为 15。每个配置所有轮次都达标时 `all_within_time_budget` 为真。短录音按时长折算，仅供初筛。仍需确认整场结果和准确率。Linux 的 `sampled_tree_rss_mib` 每 250 ms 采样一次进程树 RSS 之和，可能重复计算共享页并漏掉短时峰值。独占容器可同时记录 `memory.peak`。
+`sweep.py` 以外部进程启动至 JSON 写完的时间计算成本和目标。直接调用时 `--target-min` 默认为 15。使用 `benchmark.py --preset xeon-8-draft` 时默认传入 3.5。每个配置所有轮次都达标时 `all_within_time_budget` 为真。短录音按时长折算，仅供初筛。仍需确认整场结果和准确率。Linux 的 `sampled_tree_rss_mib` 每 250 ms 采样一次进程树 RSS 之和，可能重复计算共享页并漏掉短时峰值。独占容器可同时记录 `memory.peak`。
 
 每轮打乱配置顺序，保留各次输出和按中位耗时排序的 `summary.csv`。先用 8 至 15 分钟代表片段筛选，再对入围项跑整场。请用全新输出目录分别测试 F16 与 Q8 KV、有无重排。使用 `--textgrid` 时，输入录音须从对应标注第 0 秒开始。不同机器应采用相同的语料、输出完整性检查、权重与音频通道。
 
-`stages.csv` 给出各轮墙钟贡献。时间最长的工作进程里分别合计编码、预填充、解码时间，再加上串行在后的声纹阶段。启动开销和计时残差进入 `other_s`。`worker_gap_s` 是最长和最短进程的时间差。`margin_s` 用按音频时长折算的目标减去最慢一轮。多次复测 `unique_outputs` 大于 1 时，可根据 `segments_sha256` 和 JSON 查找变化。
+`stages.csv` 给出各轮墙钟贡献。编码、预填充、解码取耗时最长的工作进程。声纹与合并一项只计识别结束后的剩余耗时，提前提取声纹的时间已与识别重叠。启动开销和计时残差进入 `other_s`。`worker_gap_s` 是最长和最短进程的时间差。`margin_s` 用按音频时长折算的目标减去最慢一轮。多次复测 `unique_outputs` 大于 1 时，可根据 `segments_sha256` 和 JSON 查找变化。
 
 `measurements.jsonl` 还记录子进程及其已回收后代消耗的 CPU 秒、平均占用逻辑 CPU 数、主缺页次数。Linux 能读取时另记来宾全局 `guest_steal_pct`、所处 cgroup 的 `cgroup_throttled_s` 和 `cgroup_lifetime_peak_mib`。后者跨越该 cgroup 的整个生命周期，可能包括更早的任务。RSS 每 250 毫秒抽样，短峰值可能漏计，共享页可能重复计数。
 

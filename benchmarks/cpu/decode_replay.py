@@ -54,6 +54,11 @@ def replay(lengths, slots, *, chunk_seconds=DEFAULT_CHUNK_SECONDS):
 
 def verified_lengths(doc):
     p = doc["profile"]
+    if p.get("format_draft"):
+        raise ValueError(
+            "Single-token replay cannot infer draft acceptance from window lengths. "
+            "Use a run without --format-draft."
+        )
     windows = doc["windows"]
     seconds = p["chunk_seconds"]
     if not (

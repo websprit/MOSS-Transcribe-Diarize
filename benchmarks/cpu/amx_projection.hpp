@@ -153,30 +153,35 @@ class Projection {
         // Bound the A working set to ~1 MiB per core for the pinned shapes.
         const int batch = std::clamp(int((1024 * 1024) / (stride() * 4)), 1, 8);
         const int blocks = (m + 31) / 32;
+        // Reuse one activation panel across adjacent output tiles. Shorter
+        // channel strips keep the wider down projections in the same cache.
+        const int strip = k <= 1024 ? 8 : 4;
         for (int start = 0; start < blocks; start += batch) {
-            for (int j = first; j < last; ++j) {
-                const auto *b = reinterpret_cast<const uint8_t *>(weights.data() + j * panels);
+            for (int col = first; col < last; col += strip) {
                 for (int rb = start; rb < std::min(start + batch, blocks); ++rb) {
                     const auto *block = buf + rb * stride();
                     const auto *a = reinterpret_cast<const uint8_t *>(block);
                     const int count = std::min(32, m - rb * 32);
-                    auto *out = dst + size_t(rb) * 32 * n + j * 32;
-                    if (type == Format::bf16) {
-                        if (count == 32)
-                            session.multiply<true>(a, b, panels, out, size_t(n) * 4);
-                        else {
-                            session.multiply<true>(a, b, panels, tail, 128);
-                            for (int r = 0; r < count; ++r)
-                                std::memcpy(out + r * n, tail + r * 32, 128);
-                        }
-                    } else {
-                        const auto *as = block + panels * 512;
-                        const int span = panels / groups;
-                        for (int g = 0; g < groups; ++g) {
-                            session.multiply<false>(a + g * span * 2048, b + g * span * 2048, span, accum, 128);
-                            for (int r = 0; r < count; ++r)
-                                scale_add(accum + r * 32, out + r * n, as[g * 32 + r],
-                                          scales.data() + g * n + j * 32, g == 0);
+                    for (int j = col; j < std::min(col + strip, last); ++j) {
+                        const auto *b = reinterpret_cast<const uint8_t *>(weights.data() + j * panels);
+                        auto *out = dst + size_t(rb) * 32 * n + j * 32;
+                        if (type == Format::bf16) {
+                            if (count == 32)
+                                session.multiply<true>(a, b, panels, out, size_t(n) * 4);
+                            else {
+                                session.multiply<true>(a, b, panels, tail, 128);
+                                for (int r = 0; r < count; ++r)
+                                    std::memcpy(out + r * n, tail + r * 32, 128);
+                            }
+                        } else {
+                            const auto *as = block + panels * 512;
+                            const int span = panels / groups;
+                            for (int g = 0; g < groups; ++g) {
+                                session.multiply<false>(a + g * span * 2048, b + g * span * 2048, span, accum, 128);
+                                for (int r = 0; r < count; ++r)
+                                    scale_add(accum + r * 32, out + r * n, as[g * 32 + r],
+                                              scales.data() + g * n + j * 32, g == 0);
+                            }
                         }
                     }
                 }

@@ -6,6 +6,7 @@
 #include "amx_model.hpp"
 #include "amx_attention.hpp"
 #include "cpu_vnni.hpp"
+#include "cpu_pack.hpp"
 #include "encoder_i8.hpp"
 #include <cstdlib>
 #include <cstdio>
@@ -14,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace moss_cpu {
 using Tensor = ggml_tensor;
@@ -38,6 +40,7 @@ class Weights {
     Table raw, linear;
     mt::GgmlCtxPtr joined{mt::make_ctx(1024 * 1024, true)}, reordered{mt::make_ctx(1024 * 1024, true)};
     Buffer joins, packed;
+    std::vector<Tensor *> deferred;
 #ifdef MTD_VNNI_AVAILABLE
     std::unordered_map<std::string, std::unique_ptr<VnniProjection>> decode;
 #endif
@@ -91,7 +94,12 @@ class Weights {
             require(pos == ggml_nbytes(join.target), "invalid fused matrix size");
         }
     }
-    void pack(bool amx) {
+    void install(Tensor *dst) {
+        auto &w = linear.at(dst->name);
+        ggml_backend_tensor_set(dst, w->data, 0, ggml_nbytes(w));
+        w = dst;
+    }
+    void pack(bool amx, bool defer_text) {
         const char *layout = amx ? "AMX" : "CPU_REPACK";
         auto dev = ggml_backend_get_device(mt::backend());
         auto reg = ggml_backend_dev_backend_reg(dev);
@@ -123,10 +131,20 @@ class Weights {
         for (auto *dst : copies) {
             if (!dst->extra)
                 continue;
-            auto &w = linear.at(dst->name);
-            ggml_backend_tensor_set(dst, w->data, 0, ggml_nbytes(w));
-            w = dst;
+            // Only short prefill blocks can need this extra copy of the
+            // text layers. Keep the originals live until first use.
+            if (defer_text && std::strncmp(dst->name, "qwen3.blk.", 10) == 0) {
+                deferred.push_back(dst);
+                continue;
+            }
+            install(dst);
             ++count;
+        }
+        if (!count) {
+            for (auto *dst : deferred)
+                install(dst);
+            count = int(deferred.size());
+            deferred.clear();
         }
         require(count > 0, "no compatible weight transformations");
         std::fprintf(stderr, "%s matrices=%d\n", layout, count);
@@ -171,17 +189,18 @@ class Weights {
             if (prompt_attn)
                 causal = std::make_unique<Attention>();
             auto find = [&](const std::string &key) { return get(key); };
+            const int threads = option("MTD_THREADS", 1);
             if (enc_mode)
                 encoder = std::make_unique<Stage>(
                     "encoder", enc_mode, cfg.audio_layers,
                     std::initializer_list<const char *>{"attn_qkv.w", "attn_out.w", "ffn_1.w", "ffn_2.w"},
-                    find);
+                    find, threads);
             if (pre_mode)
                 prefill = std::make_unique<Stage>(
                     "prefill", pre_mode, cfg.text_layers,
                     std::initializer_list<const char *>{"attn_qkv.weight", "attn_o.weight",
                                                         "ffn_gate_up.weight", "ffn_down.weight"},
-                    find);
+                    find, threads);
 #else
             throw std::runtime_error("AMX support absent from this binary");
 #endif
@@ -213,22 +232,27 @@ class Weights {
         if (option("MTD_VNNI_DECODE")) {
 #ifdef MTD_VNNI_AVAILABLE
             require(!amx, "choose VNNI decode or the whole-model AMX layout");
-            for (const auto &item : linear) {
-                const auto &name = item.first;
-                if (name != "token_embd.weight" && name.compare(0, 10, "qwen3.blk.") != 0)
-                    continue;
-                auto *w = item.second;
+            // Queue the large vocabulary projection first.
+            std::vector<const Tensor *> source{linear.at("token_embd.weight")};
+            for (const auto &item : linear)
+                if (item.first.compare(0, 10, "qwen3.blk.") == 0)
+                    source.push_back(item.second);
+            std::vector<std::unique_ptr<VnniProjection>> weights(source.size());
+            pack_matrices(source.size(), option("MTD_THREADS", 1), [&](size_t i) {
+                auto *w = source[i];
                 require(w->type == GGML_TYPE_Q4_0 && w->ne[1] % 16 == 0,
                         "VNNI decode needs Q4_0 text and vocabulary projections");
-                decode.emplace(name, std::make_unique<VnniProjection>(w));
-            }
+                weights[i] = std::make_unique<VnniProjection>(w);
+            });
+            for (size_t i = 0; i < weights.size(); ++i)
+                decode.emplace(source[i]->name, std::move(weights[i]));
             require(decode.size() == size_t(cfg.text_layers * 4 + 1), "incomplete VNNI decode weights");
 #else
             throw std::runtime_error("VNNI decode requires an AVX-512 VNNI build");
 #endif
         }
         if (amx || repack)
-            pack(amx);
+            pack(amx, repack && pre_mode && option("MTD_VNNI_DECODE") && option("MTD_FORMAT_DRAFT"));
     }
     Tensor *audio(Context *ctx, const std::string &name, Tensor *x) {
 #ifdef MTD_AMX_AVAILABLE
@@ -250,6 +274,15 @@ class Weights {
         // Large decode batches must not be counted as prompt projections.
         if (prompt && !vocabulary && prefill && x->ne[1] >= 16)
             return prefill->run(ctx, w, x);
+        if (prompt && !vocabulary && !deferred.empty()) {
+            // Graph construction is single-threaded. Switch all layers
+            // together before ggml consumes the first short projection.
+            for (auto *dst : deferred)
+                install(dst);
+            std::fprintf(stderr, "REPACK_FALLBACK matrices=%zu\n", deferred.size());
+            deferred.clear();
+            w = mat(w->name);
+        }
 #endif
         return ggml_mul_mat(ctx, w, x);
     }

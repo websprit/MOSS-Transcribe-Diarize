@@ -5,6 +5,8 @@
 #include "transcript_parser.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <random>
 #include <thread>
 
 namespace moss_cpu {
@@ -100,9 +102,43 @@ struct Chunk {
                         seg.start, seg.end, quote(seg.speaker).c_str(), quote(seg.text).c_str());
             first = false;
         }
+        if (option("MTD_TRACE_TOKENS")) {
+            std::printf("],\"token_ids\":[");
+            for (size_t i = 0; i < ids.size(); ++i)
+                std::printf("%s%d", i ? "," : "", ids[i]);
+        }
         std::printf("]}");
     }
 };
+
+// Use the GGUF's actual filter bank and the same padding and normalization
+// as the production front end. Run in a separate process before timing.
+int check_mel(const char *path) {
+#if defined(__AVX512F__) && !defined(_WIN32)
+    mt::ModelLoader model;
+    require(model.load(path), "cannot load Mel filter bank");
+    mt::WhisperMel features(model);
+    std::vector<float> samples(30 * 16000), scalar, simd;
+    std::mt19937 rng(449);
+    for (int trial = 0; trial < 2; ++trial) {
+        if (trial)
+            for (auto &x : samples)
+                x = (int(rng() % 65536) - 32768) / 32768.f;
+        int m, t;
+        require(!setenv("MTD_SIMD_MEL", "0", 1), "cannot enable scalar Mel");
+        features.compute(samples, scalar, m, t);
+        require(!setenv("MTD_SIMD_MEL", "1", 1), "cannot enable SIMD Mel");
+        features.compute(samples, simd, m, t);
+        require(m == 80 && t == 3000 && scalar.size() == 240000 && simd.size() == scalar.size() &&
+                    std::memcmp(scalar.data(), simd.data(), scalar.size() * sizeof(float)) == 0,
+                "SIMD and scalar Mel features differ");
+    }
+    std::puts("MEL_OK cases=2 values=480000 exact=1");
+    return 0;
+#else
+    throw std::runtime_error("SIMD Mel verification requires an AVX-512 POSIX build");
+#endif
+}
 
 int transcribe(int argc, char **argv) {
     Args a(argc, argv);
@@ -123,7 +159,7 @@ int transcribe(int argc, char **argv) {
     int prompt_limit = option("MTD_CPU_PROMPT_LIMIT", 128 + 14 * a.seconds);
     require(prompt_limit > 0 && prompt_limit <= 8192, "invalid prompt limit");
     Audio audio(w, tokenizer);
-    Decoder decoder(w, lanes, prompt_limit + a.max_new, a.kv);
+    Decoder decoder(w, lanes, prompt_limit, a.max_new, a.kv);
     std::vector<size_t> live(lanes);
     std::vector<int32_t> next(lanes);
     size_t submitted = 0;
@@ -141,6 +177,7 @@ int transcribe(int argc, char **argv) {
     };
     for (int i = 0; i < lanes; ++i)
         load(i);
+    FormatDraft format(tokenizer, option("MTD_FORMAT_DRAFT"));
     size_t steps = 0, rows = 0;
     double decode_ms = 0;
     while (!live.empty()) {
@@ -172,7 +209,25 @@ int transcribe(int argc, char **argv) {
         if (live.empty())
             break;
         auto start = Clock::now();
-        decoder.advance(next);
+        if (decoder.verifying()) {
+            std::array<Draft, gqa::Layout::max_slots> drafts;
+            for (size_t j = 0; j < live.size(); ++j) {
+                const auto &ids = chunks[live[j]].ids;
+                auto &d = drafts[j];
+                d = format.propose(tokenizer, ids);
+                // Leave room for the pending token. A rejected or bonus
+                // prediction is consumed by the normal EOS/limit check.
+                d.count = std::min(d.count, a.max_new - int(ids.size()) - 1);
+            }
+            decoder.advance(next, drafts.data());
+            for (size_t j = 0; j < live.size(); ++j) {
+                auto &ids = chunks[live[j]].ids;
+                const auto &d = drafts[j];
+                ids.insert(ids.end(), d.ids.begin(), d.ids.begin() + d.count);
+            }
+        } else {
+            decoder.advance(next);
+        }
         decode_ms += elapsed(start);
         rows += live.size();
         ++steps;
@@ -195,6 +250,8 @@ int transcribe(int argc, char **argv) {
 } // namespace moss_cpu
 int main(int argc, char **argv) {
     try {
+        if (argc == 3 && std::string(argv[1]) == "--check-mel")
+            return moss_cpu::check_mel(argv[2]);
         return moss_cpu::transcribe(argc, argv);
     } catch (const std::exception &error) {
         std::fprintf(stderr, "CPU error: %s\n", error.what());

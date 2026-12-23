@@ -110,14 +110,16 @@ def main(argv):
   check-gqa [--full | --check-vnni-gqa | --bench THREADS REPEATS]
   check-vnni
   check-gelu
+  check-mel
   compare input.wav /work/test [--mode baseline --mode int8-bf16]
   compare input.wav /work/hour --preset xeon-8-meeting --no-reference
+  compare input.wav /work/verified --preset xeon-8-draft --no-reference --repeats 3
   compare input.wav /work/fast --preset xeon-8-fast --link recurrent [--repeats 3]
   compare input.wav /work/control --preset xeon-8-f16
   score transcript.json reference.TextGrid
   speaker-errors transcript.json reference.TextGrid
   meeting-report transcript.json reference.TextGrid
-  choose-meeting reference.TextGrid sweep-directory [sweep-directory ...]
+  choose-meeting reference.TextGrid sweep-directory [sweep-directory ...] [--require-identical]
 
 Defaults: 2 workers x 4 threads x 4 slots, {DEFAULT_CHUNK_SECONDS}s windows, Q8/Q4 + CPU_REPACK,
 F16 KV and offline CAM++ (8 workers x 1 thread). Use --plain to disable packing or --amx to try AMX.
@@ -128,8 +130,13 @@ Use --paired-gqa to share F16 K/V reads between decoder query pairs.
 Add --vnni-gqa to pack the F16 prompt for INT8 decode attention.
 Use --vnni-decode to accelerate Q4_0 decode on AVX-512 VNNI CPUs.
 Use --simd-gelu for AVX-512 Whisper bias and activation.
+Use --simd-mel for AVX-512 audio features. --no-huge-kv skips the draft preset's huge-page hint.
+On a four-core SMT2 guest, --preset xeon-8-draft spreads workers across cores. Use --no-spread-smt to compare.
+Add --trace-tokens to every sweep for exact checks with choose-meeting --require-identical.
+Use --format-draft time with --paired-gqa --vnni-decode --static-kv to verify format tokens in parallel.
 Use --amx-prefill-attn for causal prompt attention with F16 K/V.
 Use --schedule activity to assign busier windows first without skipping audio.
+Use --schedule balanced to account for short final windows with two workers (default for xeon-8-draft).
 Use --link recurrent to compare isolated speaker clusters to recurring voices.
 MOSS_ISA=auto|avx2|avx512|amx chooses the executable. No external requests.""")
         return
@@ -146,6 +153,7 @@ MOSS_ISA=auto|avx2|avx512|amx chooses the executable. No external requests.""")
         "check-gqa",
         "check-vnni",
         "check-gelu",
+        "check-mel",
         "meeting-report",
         "choose-meeting",
     ):
@@ -199,8 +207,15 @@ MOSS_ISA=auto|avx2|avx512|amx chooses the executable. No external requests.""")
         raise SystemExit("VNNI GQA requires the AVX-512 or AMX binary")
     if (action == "check-gelu" or options(args, "--simd-gelu")) and isa == "avx2":
         raise SystemExit("SIMD GELU requires the AVX-512 or AMX binary")
+    if (action == "check-mel" or options(args, "--simd-mel")) and isa == "avx2":
+        raise SystemExit("SIMD Mel requires the AVX-512 or AMX binary")
     print(f"Linux amd64 executable: {isa}", file=sys.stderr)
     base = HERE / "bin" / isa
+    if action == "check-mel":
+        if args or plain:
+            raise SystemExit("check-mel does not accept arguments")
+        program = str(base / "moss-transcribe")
+        os.execv(program, [program, "--check-mel", str(MODELS / "mixed.gguf")])
     if action in ("check-vnni", "check-gelu"):
         if args or plain:
             raise SystemExit(f"{action} does not accept arguments")

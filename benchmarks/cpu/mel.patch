@@ -1,0 +1,15 @@
+--- a/src/mel.cpp
++++ b/src/mel.cpp
+@@ -1,0 +2,2 @@
++#include "cpu_mel.hpp"
++#include <cstdlib>
+@@ -85 +87,8 @@
+-    for (int t = 0; t < n_frames; ++t) {
++    int done = 0;
++#if defined(__AVX512F__)
++    const auto *batch = std::getenv("MTD_SIMD_MEL");
++    if (batch && *batch == '1' && n_fft_ == 400 && n_bins_ == 201)
++        done = moss_cpu::mel_frames(x.data(), hop_, n_frames, n_mels_, window_.data(),
++                                    cos_.data(), sin_.data(), fb_.data(), out.data());
++#endif
++    for (int t = done; t < n_frames; ++t) {

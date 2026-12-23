@@ -29,8 +29,8 @@ def core_groups():
     return [sorted(group) for _, group in sorted(cores.items())]
 
 
-def choose_cores(groups, workers, threads, smt=False):
-    """Prefer separate physical cores. If needed keep SMT siblings in one worker."""
+def choose_cores(groups, workers, threads, smt=False, spread=False):
+    """Prefer physical cores, then use available siblings in the chosen order."""
     needed = workers * threads
     if needed <= len(groups):
         return [group[0] for group in groups[:needed]]
@@ -39,7 +39,11 @@ def choose_cores(groups, workers, threads, smt=False):
             f"{needed} physical cores requested, {len(groups)} available. "
             "Lower the thread count or allow --smt."
         )
-    # Balanced NUMA-local assignments for e.g. two workers on four SMT2 cores.
+    # Split a full set of siblings across workers. When one worker finishes
+    # the other still has a thread on every core. Use actual allowed CPU IDs.
+    if spread and threads == len(groups) and all(len(g) >= workers for g in groups):
+        return [g[i] for i in range(workers) for g in groups]
+    # Keep groups together for asymmetric cpusets and the default policy.
     if len(groups) % workers == 0:
         span = len(groups) // workers
         chosen = []

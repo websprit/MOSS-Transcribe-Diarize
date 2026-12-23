@@ -7,10 +7,10 @@ compare=no
 reference=yes
 if [[ ${1:-} == --no-reference ]]; then reference=no; shift; fi
 if [[ ${1:-} == --compare ]]; then compare=yes; shift; fi
-if [[ ${1:-} != --check-amx && ${1:-} != --check-gqa && $# -lt 2 ]] ||
+if [[ ${1:-} != --check-amx && ${1:-} != --check-gqa && ${1:-} != --check-mel && $# -lt 2 ]] ||
    [[ ${1:-} == --choose-meeting && $# -lt 3 ]]; then
-  echo "Usage: $0 --check-amx | --check-gqa | [--no-reference] [--compare] meeting.wav new-output-directory [options]" >&2
-  echo "       $0 --choose-meeting reference.TextGrid sweep-directory [sweep-directory ...]" >&2
+  echo "Usage: $0 --check-amx | --check-gqa | --check-mel | [--no-reference] [--compare] meeting.wav new-output-directory [options]" >&2
+  echo "       $0 --choose-meeting reference.TextGrid sweep-directory [sweep-directory ...] [--require-identical]" >&2
   exit 2
 fi
 base=$(cd "$(dirname "$0")" && pwd)
@@ -49,10 +49,13 @@ if ! image=$(find_loaded_image); then
     exit 1
   fi
 fi
-if [[ ${1:-} == --check-amx || ${1:-} == --check-gqa ]]; then
+if [[ ${1:-} == --check-amx || ${1:-} == --check-gqa || ${1:-} == --check-mel ]]; then
+  action=${1#--}
+  set -- "$action"
+  if [[ $action != check-mel ]]; then set -- "$@" --full; fi
   exec docker run --rm --pull never --platform linux/amd64 --network none \
     --env MOSS_ISA --env MOSS_TRANSLATED_TEST --read-only --cap-drop ALL \
-    --security-opt no-new-privileges "$image" "${1#--}" --full
+    --security-opt no-new-privileges "$image" "$@"
 fi
 if [[ ${1:-} == --choose-meeting ]]; then
   grid=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
@@ -60,12 +63,16 @@ if [[ ${1:-} == --choose-meeting ]]; then
   shift 2
   mounts=( -v "$grid:/reference.TextGrid:ro" )
   paths=()
+  identical=no
   for folder in "$@"; do
+    if [[ $folder == --require-identical ]]; then identical=yes; continue; fi
     source_dir=$(cd "$folder" && pwd)
     path="/sweep-${#paths[@]}"
     mounts+=(-v "$source_dir:$path:ro")
     paths+=("$path")
   done
+  if [[ ${#paths[@]} == 0 ]]; then echo "Missing sweep directory" >&2; exit 2; fi
+  if [[ $identical == yes ]]; then paths+=(--require-identical); fi
   exec docker run --rm --pull never --platform linux/amd64 --network none \
     --read-only --cap-drop ALL --security-opt no-new-privileges \
     --user "$(id -u):$(id -g)" "${mounts[@]}" "$image" \

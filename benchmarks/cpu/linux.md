@@ -1,6 +1,6 @@
 # MOSS 离线转写 · 8 vCPU / 32 GB
 
-目标是一条 60 分钟录音在 15 分钟内生成带时间戳和全场说话人编号的 JSON。需要 Linux amd64、Docker 和可用的 AVX2、FMA、F16C、SSE4.2 指令。镜像包含推理程序、混合量化模型、声纹模型及 Python 依赖，运行时不需要网络或 GPU。
+在 8 vCPU Xeon 上验证 60 分钟录音能否在 3 分 30 秒内生成带时间戳和全场说话人编号的 JSON。镜像包含完整的混合量化模型、声纹模型和运行环境，可离线使用。基础路径需要 Linux amd64、Docker 和 AVX2、FMA、F16C、SSE4.2 指令。下面的 Xeon 预设还需要 AVX-512 VNNI 和可用的 AMX。
 
 ## 优先用离线包
 
@@ -13,13 +13,31 @@ sha256sum -c SHA256SUMS
 
 # 支持 AMX 的 Xeon，使用自己的单声道 PCM16、16 kHz 录音
 bash verify-8vcpu.sh --check-amx
-bash verify-8vcpu.sh --no-reference --compare /path/to/meeting.wav hour --preset xeon-8-meeting
+bash verify-8vcpu.sh --check-mel
+bash verify-8vcpu.sh --no-reference --compare /path/to/meeting.wav hour --preset xeon-8-draft
 cat hour/compare/comparison.csv
 ```
 
-转写结果在 `hour/compare/int8-int8/2x4x16-0.json`。默认跑一次，验收时可加 `--repeats 3`。预设 `xeon-8-meeting` 开启跨窗声纹匹配，自动估计人数。它使用 120 秒窗、2 个进程、每进程 4 个线程和最多 16 个解码槽，适合 32 GiB 级别的实例。人数及标签是否正确需单独复核。
+转写结果在 `hour/compare/int8-int8/2x4x16-0.json`。默认跑一次，验收时可加 `--repeats 3`。`xeon-8-draft` 使用 120 秒窗、2 个进程、每进程 4 个线程和最多 16 个解码槽。它向完整模型提交少量格式候选，逐项核对全词表最大值，并用 CAM++ 跨窗匹配声纹，自动估计人数。建议使用 32 GiB 级别的实例。加 `--no-huge-kv` 可取消 KV 缓冲区的透明大页请求，减少内存压力。
 
-想测试更快的 INT8 解码缓存，可在新目录用 `--preset xeon-8-fast --link recurrent`。对应文件在 `compare/int8-bf16/2x4x16-0.json`。内存较少时可用 `--preset xeon-8-f16 --link recurrent` 将每进程槽数降到 8。精度与耗时会随录音变化。
+要对比 INT8 解码缓存，可在新目录用 `--preset xeon-8-fast --link recurrent`。对应文件在 `compare/int8-bf16/2x4x16-0.json`。内存较少时可用 `--preset xeon-8-f16 --link recurrent` 将每进程槽数降到 8。精度与耗时会随录音变化。
+
+在 4 核 8 线程的来宾系统上，`xeon-8-draft` 默认给两个进程各分配每个物理核上的一个线程。用 `--no-spread-smt` 可对照把同核线程放在同一进程的方式。用 `--no-pin` 则交给 Linux 调度。程序不会更改主机 SMT 设置。
+
+### 核对加速前后每个 token
+
+准备与录音对应的人工标注，先跑一次逐步解码，再跑三次加速版。只在最后一步挂载标注。目录名不能与已有结果重复。
+
+```bash
+bash verify-8vcpu.sh --no-reference --compare /path/to/meeting.wav control \
+  --preset xeon-8-meeting --trace-tokens
+bash verify-8vcpu.sh --no-reference --compare /path/to/meeting.wav verified \
+  --preset xeon-8-draft --trace-tokens --repeats 3
+bash verify-8vcpu.sh --choose-meeting /path/to/meeting.TextGrid \
+  control/compare/int8-int8 verified/compare/int8-int8 --require-identical
+```
+
+只有音频摘要、逐窗词元、全场片段和时间戳异常一致，且每轮的时间线及说话人检查都通过，才会得到 `identical_outputs=true`。完整标注中每名说话人都必须与输出按发言重叠时间互为最佳匹配。仍需查看逐轮的文字和说话人错误率，确认基线本身是否可用。原始词元可以还原发言内容，按会议原文保管。
 
 ### 自动识别人数并在转写后核对
 
@@ -55,7 +73,7 @@ bash verify-8vcpu.sh moss-cpu-sample/meeting.wav compare \
 
 默认只跑一轮 `2x4x4`，120 秒连续分窗，编码器及适配器 Q8_0，解码器和词表 Q4_0，F16 KV，CPU 权重重排。可用 `--chunk-sec 60` 切换到 60 秒窗。声纹阶段在语音识别结束后启动 8 个单线程任务，按整场聚类。直接调用源码里的 `run.py` 和 `sweep.py` 时，须显式设置 `--cam-workers 8 --cam-threads 1` 才与镜像一致。
 
-10 分钟在 150 秒内完成才满足等比例预算。建议先复测 120 秒以内的配置，给业务音频和云机波动留约两成余量。改变内核会影响数值，选最快配置时一起看 CER、cpCER 和 DER。旁边有同名 `.TextGrid` 标注文件时，脚本会自动挂载并在计时后评分。录音、结果都只保存在本地。
+按一小时 3 分 30 秒的目标折算，10 分钟音频的预算为 35 秒。沿用一小时 15 分钟的旧目标时，预算为 150 秒。短片段能用于初筛，最终请用连续一小时的音频复测。改变内核会影响数值，选最快配置时一起看 CER、cpCER 和 DER。旁边有同名 `.TextGrid` 标注文件时，脚本会自动挂载并在计时后评分。录音、结果都只保存在本地。
 
 ### Intel AMX 真机的优先测试
 
@@ -80,7 +98,7 @@ cat hour-amx/compare/comparison.csv
 
 `--compare` 默认跑 `baseline`、`int8-off`、`int8-int8`、`int8-bf16`、`bf16-bf16`。第一项为重排后的 Q8/Q4 对照，其他名称的前后部分依次表示编码器和预填充，用 `off` 关闭某一阶段的专用内核。`int8g` 每 256 个输入通道独立缩放。自回归解码保留压缩权重。`--amx-attn` 只作用于对照组以外的配置。要单独隔离注意力收益，使用 `bash verify-8vcpu.sh --compare moss-cpu-sample/meeting.wav only-attn --mode baseline --mode attn-only`。原始输出中 `runs[].amx_stages` 和 `amx_attention_heads` 提供执行计数。
 
-`hour_within_900s` 仅在 Linux x86 可见且允许 8 个逻辑 CPU、无已知更低配额、录音恰好 3,600 秒、启用跨窗声纹、没有丢段或未匹配片段且时间越界最多 0.25 秒时给出判断。它使用最慢一轮的时间。空值表示条件不齐，不能用它判定达标。仍需核对云实例规格、32 GB 内存、语音内容和说话人质量。比较结果仅含数值及运行模式，详细 JSON 包含会议原文。
+`hour_within_210s` 和 `hour_within_900s` 仅在 Linux x86 可见且允许 8 个逻辑 CPU、无已知更低配额、录音恰好 3,600 秒、启用跨窗声纹、没有丢段或未匹配片段且时间越界最多 0.25 秒时给出判断。两项都使用最慢一轮的时间。短录音的折算速度不能用来判定整小时达标。仍需核对实例规格、内存、语音内容和说话人质量。比较结果仅含数值及运行模式，详细 JSON 包含会议原文。
 
 在支持 AMX 的 Xeon 上可用以下组合对照精度和速度。先检查 `--check-amx`，再把 `meeting.wav` 替换为 16 kHz 单声道 PCM16 录音。若有同名 `.TextGrid`，脚本会在推理计时结束后对全场打分。
 
@@ -113,7 +131,7 @@ bash verify-8vcpu.sh moss-cpu-sample/meeting.wav decode-ggml
 bash verify-8vcpu.sh moss-cpu-sample/meeting.wav decode-paired --paired-gqa
 ```
 
-支持 AVX-512 VNNI 的新构建可以通过 `docker run --rm --network none moss-cpu:8vcpu check-vnni` 自检。解码对照命令可追加 `--vnni-decode`。它使用混合模型的 Q4_0 语言层和 Q4_0 词表。逐词元解码最多支持 16 槽，`--group-chunks` 控制单进程每次加载后连续处理的窗口数。完整参数与计数见[源码说明](README.md#avx-512-vnni-解码)。
+支持 AVX-512 VNNI 的构建可以运行下文「直接使用 Docker」中的 `check-vnni` 自检。解码对照命令可追加 `--vnni-decode`。它使用混合模型的 Q4_0 语言层和 Q4_0 词表。逐词元解码最多支持 16 槽，`--group-chunks` 控制单进程每次加载后连续处理的窗口数。
 
 比较两个输出目录内的 `bench/stages.csv` 和 `bench/summary.csv`。`--compare` 中添加 `--paired-gqa` 会对所有模式生效。它无法与 `--kv q8` 同时使用。具体收益受到缓存、内存通道和有效批大小影响。即使内核用时下降，如果选字不同导致总用时增加或质量变差，也应重新权衡。
 
@@ -134,6 +152,7 @@ bash verify-8vcpu.sh moss-cpu-sample/meeting.wav tiles --amx
 - `--amx` 是独立的整模型对照选项，将支持的量化权重交给 ggml AMX INT8 后端。纯 Q8 文件在通用 x86 上可用 `--plain` 关闭重排。以 `MOSS_ISA=avx2 bash verify-8vcpu.sh ...` 可强制选 AVX2。默认自动检查来宾可见指令，满足 VNNI、BF16 等条件才选择 AVX-512 版。
 - `--schedule interleave` 可测试把相邻窗口交给不同进程。`--prefill 1024` 调整预填充块大小，`--bwin 2` 让编码器合算两块 30 秒输入。每次改变一个变量，观察耗时和质量。
 - `--schedule activity` 按音频能量估计窗口工作量，优先分配较密集的窗口。预读计入墙钟时间，保留全部采样点和原时间轴。对比 `--schedule interleave` 时检查 `worker_gap_s`、`outer_wall_s` 和 `segments_sha256`。估计对所有输入不保证有效。
+- `--schedule balanced` 是 `xeon-8-draft` 的默认调度。两个进程分到相同窗数且最后一窗较短时，按平均活跃度估计尾窗缺少的工作量。如果估计差距大于所有完整窗活跃帧数相对均值的绝对偏差之和，就把包含较多活跃音频的完整窗分给有短尾窗的进程。排序时按 100 毫秒统计是否存在活跃帧。其他情况沿用 `activity`。调度只改变处理顺序，不能保证每场都更快。
 
 ### 一小时验收
 
@@ -146,7 +165,7 @@ cat full/bench/stages.csv
 ```
 
 1. 确认 `plan.json` 的处理器、核心分组、内存、CPU 配额及命令，`translated_test` 必须为 false。脚本默认按拓扑绑核，物理核不够时才用 SMT 兄弟线程。无法获取拓扑时加 `--no-pin`，或用 `--cores 0,2,4,6,1,3,5,7` 手动指定顺序。该序列仅为示例。`--cpus 8` 限制累计 CPU 时间，机器的物理核数和内存上限需另行核对。
-2. 在 `summary.csv` 看 `audio_s=3600`、`max_s<=900` 和 `margin_s>=0`。计时包含 Python 启动、模型加载、分段、语音识别、声纹处理及 JSON 写盘。镜像载入、容器启动、上传、转码和排队另计。`--hourly-usd` 可填实际每机时美元单价，成本按中位墙钟折算。三轮足以初步观察波动，P95 需覆盖更多会议。
+2. 在 `summary.csv` 看 `audio_s=3600` 和最慢一轮的 `max_s`。3 分 30 秒目标要求 `max_s<=210`，15 分钟目标要求 `max_s<=900`。计时包含 Python 启动、模型加载、分段、语音识别、声纹处理及 JSON 写盘。镜像载入、容器启动、上传、转码和排队另计。`--hourly-usd` 可填实际每机时美元单价，成本按中位墙钟折算。三轮足以初步观察波动，P95 需覆盖更多会议。
 3. `stages.csv` 按耗时最长的进程拆分编码、预填充、解码。`worker_gap_s` 反映收尾差距，`other_s` 为墙钟余量，含启动和 I/O。`measurements.jsonl` 还记录进程树 RSS 抽样、子进程 CPU 时间、主缺页、可读的来宾 steal 和 cgroup 限流时间。共享页可重复计入 RSS，抽样可能错过短峰值。cgroup 峰值涵盖该组整个生命周期，来宾计数可能含其他作业。
 4. 检查 `*.json` 的末段、空白窗、重复、人数、跨片段身份和 `timestamp_anomalies`。`dropped` 表示原始片段没有进入正常时间线。不同轮次 `unique_outputs` 大于 1 时检查输出差异。计时达标仍需检查质量。结果目录含转写原文，须妥善保管。
 
@@ -161,20 +180,36 @@ python3 review.py screen both full > comparison.csv
 `input_group` 对应参数的先后顺序，从 1 开始。每个配置占一行，`time_margin_s` 为按录音时长分配的预算减去最慢一轮的时间。核对以下信息后再判断是否适合业务。
 
 - `environment=x86_8_logical` 仅表示记录中是 Linux x86、系统可见 8 个逻辑处理器且未标记为转译。另核实实例规格、`guest_gib`、`allowed_cpus`、`quota_cpus`、`pin_groups` 和 `cgroup_limit_gib`。大机器设置 `--cpus 8` 仍然是大机器。`translation` 或 `other_platform` 只能作为验证参考。脚本不能独立识别所有虚拟化方式。
-- `full_3600s_with_speakers=True`、`target_minutes_per_hour=15`、`max_s<=900`、`time_margin_s>=0` 表示满足本次的输入时长和时间条件。确认配置质量时，先看所有轮次最坏的空窗、最长空白、重复、丢弃和未归并发言数，再检查实际录音和结果。`min_union_s` 是输出时间区间并集的最小长度，包含停顿的录音通常低于 3,600 秒。
+- 核对 `full_3600s_with_speakers=True`、`time_margin_s>=0` 和计划的每小时分钟数。`xeon-8-draft` 的默认值为 `target_minutes_per_hour=3.5`，其余配置默认 15。确认配置质量时，先看所有轮次最坏的空窗、最长空白、重复、丢弃和未归并发言数，再检查实际录音和结果。`min_union_s` 是输出时间区间并集的最小长度，包含停顿的录音通常低于 3,600 秒。
 - 检查程序会校验分窗编号对应的时间、计时记录与发言列表摘要、目标轮数和 EOS 数。CSV 仅汇总配置和数值，省略文件路径、发言、声纹、摘要和主机名称。要比较不同机器，记录每个 `input_group` 对应的机器与输入。原始输出目录仍含会议内容。
 
 ## 直接使用 Docker
 
+在离线包目录核对校验和后，先载入本次导出的镜像。按归档提供的 ID 选镜像，可以在同一主机保留多个版本。后续示例共用当前 Bash 会话里的 `image`。
+
 ```bash
-docker load -i moss-cpu-8vcpu.tar
+sha256sum -c SHA256SUMS && docker load -i moss-cpu-8vcpu.tar
+image=$(
+  while IFS= read -r candidate; do
+    if docker image inspect "$candidate" >/dev/null 2>&1; then
+      printf '%s\n' "$candidate"
+      break
+    fi
+  done < moss-cpu-8vcpu.id
+)
+docker image inspect --format '{{.Id}}' "$image"
+```
+
+确认打印了镜像 ID 后，可以挂载录音和结果目录。
+
+```bash
 mkdir -p results
 moss_cpu() {
   docker run --rm --platform linux/amd64 --network none --read-only \
     --cap-drop ALL --security-opt no-new-privileges \
     --user "$(id -u):$(id -g)" --cpus 8 --tmpfs /tmp:rw,nosuid,size=1g \
     -v "$PWD/meeting.wav:/input.wav:ro" -v "$PWD/results:/work" \
-    moss-cpu:8vcpu "$@"
+    "$image" "$@"
 }
 moss_cpu run /input.wav --out /work/meeting.json
 moss_cpu sweep /input.wav --config 2x4x4 --pin --smt --repeats 3 --out /work/validation
@@ -183,14 +218,15 @@ moss_cpu sweep /input.wav --config 2x4x4 --pin --smt --repeats 3 --out /work/val
 上面两条可以单独使用。每次复测请指定新的输出目录。内核自检不需要音频文件。
 
 ```bash
-docker run --rm --network none moss-cpu:8vcpu check-int8
-docker run --rm --network none moss-cpu:8vcpu kernel 4 9 > kernel.csv
-docker run --rm --network none moss-cpu:8vcpu kernel 4 3 --encoder \
+docker run --rm --network none "$image" check-int8
+docker run --rm --network none "$image" check-vnni
+docker run --rm --network none "$image" kernel 4 9 > kernel.csv
+docker run --rm --network none "$image" kernel 4 3 --encoder \
   --int8-encoder --head-attn > encoder.csv
-docker run --rm --network none moss-cpu:8vcpu kernel 4 3 --vocab > vocab.csv
-docker run --rm --network none moss-cpu:8vcpu check-amx --full
-docker run --rm --network none moss-cpu:8vcpu kernel 4 3 --amx-encoder int8 --amx-attn > encoder-amx.csv
-docker run --rm --network none moss-cpu:8vcpu kernel 4 3 --amx-prefill bf16 > prefill-amx.csv
+docker run --rm --network none "$image" kernel 4 3 --vocab > vocab.csv
+docker run --rm --network none "$image" check-amx --full
+docker run --rm --network none "$image" kernel 4 3 --amx-encoder int8 --amx-attn > encoder-amx.csv
+docker run --rm --network none "$image" kernel 4 3 --amx-prefill bf16 > prefill-amx.csv
 ```
 
 最后三行仅适用于支持 AMX 的机器。`kernel` 默认模拟单个 Qwen3 投影。`--encoder` 模拟一个 30 秒输入对应的 Whisper 层，未计卷积、加载及语言模型。单层用时只能用于初筛。苹果电脑上的 amd64 转译用于验证功能，转译耗时不能代表原生 x86 性能。

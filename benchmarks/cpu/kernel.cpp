@@ -354,10 +354,11 @@ static int check_vnni(ggml_backend_t cpu) {
         moss_cpu::VnniProjection projection(w);
         if (projection.bytes() != ggml_nbytes(w))
             return 4;
-        for (int rows = 1; rows <= 16; rows++) {
+        constexpr int max_rows = 32; // Include extra rows from speculative verification.
+        for (int rows = 1; rows <= max_rows; rows++) {
             // At full batch, a single worker crosses the cache strip
             // boundary for 3072 inputs, exercising the final short strip.
-            ggml_backend_cpu_set_n_threads(cpu, rows == 1 || rows == 16 ? 1 : (rows % 2 ? 4 : 8));
+            ggml_backend_cpu_set_n_threads(cpu, rows == 1 || rows == max_rows ? 1 : (rows % 2 ? 4 : 8));
             auto *ctx = ggml_init({4 * 1024 * 1024, nullptr, false});
             auto *x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, rows);
             auto *input = static_cast<float *>(x->data);
@@ -394,7 +395,7 @@ static int check_vnni(ggml_backend_t cpu) {
             ggml_free(ctx);
             ++cases;
         }
-        if (projection.matrices() != 16 || projection.inputs() != 136)
+        if (projection.matrices() != max_rows || projection.inputs() != max_rows * (max_rows + 1) / 2)
             return 4;
         ggml_free(weights);
     }

@@ -94,12 +94,13 @@ def choose(rows):
     if not candidates:
         return None
     _, wall, index, config, seconds = min(candidates)
-    return dict(input_group=index, config=config, chunk_seconds=seconds, median_s=wall)
+    return {"input_group": index, "config": config, "chunk_seconds": seconds, "median_s": wall}
 
 
-def compare(folders, grid):
+def compare(folders, grid, *, require_identical=False):
     rows = []
     digests = set()
+    reference = None
     for index, folder in enumerate(folders, 1):
         # Validate the plan, repeated trials and output digests before ranking.
         if (folder / "bench").is_dir():
@@ -115,13 +116,44 @@ def compare(folders, grid):
             m = json.loads(line)
             cfg, trial = m["config"], m["trial"]
             doc = json.loads((folder / f"{cfg}-{trial - 1}.json").read_bytes())
-            rows.append(dict(input_group=index, config=cfg, trial=trial, **evaluate(doc, m, grid)))
-    return {"selected": choose(rows), "audio_digest_verified": None not in digests, "trials": rows}
+            score = evaluate(doc, m, grid)
+            if require_identical:
+                if digest is None or not doc["profile"].get("trace_tokens"):
+                    raise ValueError("Exact comparison needs audio hashes and --trace-tokens on every run")
+                if not (
+                    score["integrity"] and score["count_matches"]
+                    and score["mutual_best_speakers"] == score["time_matched_speakers"]
+                    == score["ref_speakers"]
+                ):
+                    raise ValueError(f"Invalid timeline or speaker count in group {index}, {cfg}, trial {trial}")
+                # Check raw greedy outputs as well as the final diarized
+                # segments. Different token sequences can parse identically.
+                observed = (
+                    [(w["offset"], w["duration"], w["token_ids"]) for w in doc["windows"]],
+                    doc["segments"],
+                    doc["timestamp_anomalies"],
+                )
+                if reference is None:
+                    reference = observed
+                elif reference != observed:
+                    raise ValueError(f"Output changed in group {index}, {cfg}, trial {trial}")
+            rows.append(dict(input_group=index, config=cfg, trial=trial, **score))
+    result = {"selected": choose(rows), "audio_digest_verified": None not in digests, "trials": rows}
+    if require_identical:
+        if len(rows) < 2:
+            raise ValueError("Exact comparison needs at least two runs")
+        result["identical_outputs"] = True
+    return result
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("textgrid", type=Path)
     parser.add_argument("sweeps", type=Path, nargs="+", help="Directories containing measurements.jsonl")
+    parser.add_argument(
+        "--require-identical", action="store_true",
+        help="Require identical raw token IDs, segments and anomalies, and verify the speaker count against labels.",
+    )
     args = parser.parse_args()
-    print(json.dumps(compare(args.sweeps, args.textgrid), indent=2, allow_nan=False))
+    result = compare(args.sweeps, args.textgrid, require_identical=args.require_identical)
+    print(json.dumps(result, indent=2, allow_nan=False))

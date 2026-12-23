@@ -18,7 +18,7 @@ from unittest.mock import patch
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from benchmark import flags, is_hour_trial
+from benchmark import is_hour_trial
 from budget import scale, sensitivity
 from host import choose_cores, core_groups, counter_delta, measured, steal_ticks
 from launch import AMX, AVX2, AVX512, choose_isa, kernel_args, requires_amx
@@ -31,7 +31,9 @@ from run import (
     merge,
     parse_run,
     plan,
+    repack_counts,
     tile_evidence,
+    verification,
     vnni_evidence,
     worker_input,
 )
@@ -167,6 +169,9 @@ class CpuTests(unittest.TestCase):
             ],
         }
         self.assertEqual(verified_lengths(sample), [2, 3])
+        for mode in ("tags", "time"):
+            with self.assertRaisesRegex(ValueError, "draft acceptance"):
+                verified_lengths({**sample, "profile": dict(sample["profile"], format_draft=mode)})
         longer = {
             "profile": dict(sample["profile"], chunk_seconds=120, audio_s=240),
             "windows": [
@@ -271,6 +276,12 @@ esac
             self.assertIn("choose-meeting /reference.TextGrid /sweep-0", result.stdout)
             self.assertIn(":/sweep-0:ro", result.stdout)
             self.assertNotIn(".wav", result.stdout)
+            result = check(config, "--choose-meeting", "test.TextGrid", "out", "--require-identical")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("/sweep-0 --require-identical", result.stdout)
+            result = check(config, "--check-mel")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(result.stdout.rstrip().endswith(" check-mel"))
             ids.write_text("moss-cpu:8vcpu\n")
             self.assertNotEqual(check(config).returncode, 0)
 
@@ -332,21 +343,55 @@ esac
                 return options
 
         common = (
-            "--chunk-sec 120 --schedule activity --amx-attn --amx-prefill-attn "
+            "--chunk-sec 120 --amx-attn --amx-prefill-attn "
             "--paired-gqa --vnni-decode --simd-gelu"
         )
         for name, flags in (
-            ("xeon-8-meeting", "--mode int8-int8 --config 2x4x16 --link recurrent "
-                               "--static-kv --group-chunks 120 --prefill 1024"),
+            (
+                "xeon-8-meeting",
+                (
+                    "--mode int8-int8 --config 2x4x16 --link recurrent "
+                    "--static-kv --group-chunks 120 --prefill 1024"
+                ),
+            ),
+            (
+                "xeon-8-draft",
+                (
+                    "--mode int8-int8 --config 2x4x16 --link recurrent "
+                    "--static-kv --group-chunks 120 --prefill 1024 --simd-mel "
+                    "--format-draft time --huge-kv --spread-smt --target-min 3.5"
+                ),
+            ),
             ("xeon-8-fast", "--mode int8-bf16 --config 2x4x16 --vnni-gqa --prefill 1024"),
             ("xeon-8-f16", "--mode int8-int8 --config 2x4x8 --prefill 512"),
         ):
+            schedule = "balanced" if name == "xeon-8-draft" else "activity"
             self.assertEqual(
                 parse("--preset", name, "--repeats", "3"),
-                parse(*(common + " " + flags + " --repeats 3").split()),
+                parse(*(common + " " + flags + f" --schedule {schedule} --repeats 3").split()),
             )
         brief = parse("--preset", "xeon-8-fast", "--chunk-sec", "60", "--prefill", "512")
         self.assertEqual((brief["chunk_sec"], brief["prefill"]), (60, 512))
+        optimized = parse("--preset", "xeon-8-draft")
+        self.assertTrue(optimized["huge_kv"])
+        self.assertTrue(optimized["spread_smt"])
+        self.assertFalse(parse("--preset", "xeon-8-draft", "--no-pin")["spread_smt"])
+        self.assertEqual(
+            parse("--preset", "xeon-8-draft", "--schedule", "activity"),
+            dict(optimized, schedule="activity"),
+        )
+        self.assertEqual(
+            parse("--preset", "xeon-8-draft", "--no-spread-smt"),
+            dict(optimized, spread_smt=False),
+        )
+        self.assertEqual(
+            parse("--preset", "xeon-8-draft", "--no-huge-kv"),
+            dict(optimized, huge_kv=False),
+        )
+        for bad in ("--spread-smt --no-pin", "--separate-draft-kv", "--huge-kv", "--format-draft time",
+                    "--format-draft tags --vnni-gqa --vnni-decode --paired-gqa --static-kv"):
+            with patch.object(sys, "stderr", io.StringIO()), self.assertRaises(SystemExit):
+                parse(*bad.split())
         override = parse("--preset", "xeon-8-meeting", "--link", "offline", "--group-chunks", "15")
         self.assertEqual((override["link"], override["group_chunks"]), ("offline", 15))
         normal = parse()
@@ -394,7 +439,56 @@ esac
             ):
                 benchmark.main()
 
+    def test_deferred_prefill_projections(self):
+        args = SimpleNamespace(
+            amx=False, repack=True, vnni_decode=True, amx_prefill="int8", format_draft="time"
+        )
+        start = "CPU_REPACK matrices=1\n"
+        late = "REPACK_FALLBACK matrices=112\n"
+        self.assertEqual(repack_counts(start, args), (1, 0))
+        self.assertEqual(repack_counts(start + late, args), (113, 112))
+        for bad in (late, start + late * 2, start + late.replace("112", "113")):
+            with self.assertRaisesRegex(RuntimeError, "deferred"):
+                repack_counts(bad, args)
+        args.format_draft = None
+        with self.assertRaisesRegex(RuntimeError, "deferred"):
+            repack_counts(start + late, args)
+
+    def test_simd_mel_needs_evidence_and_avx512(self):
+        import benchmark
+        import launch
+
+        for argv in (["run", "sample.wav", "--simd-mel"], ["check-mel"]):
+            with (
+                patch("launch.sys.platform", "linux"),
+                patch("launch.platform.machine", return_value="x86_64"),
+                patch("launch.choose_isa", return_value="avx2"),
+                patch.object(Path, "read_text", return_value="flags : avx2"),
+                self.assertRaisesRegex(SystemExit, "SIMD Mel"),
+            ):
+                launch.main(argv)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "mode").write_text("cpu")
+            wav = root / "input.wav"
+            wav.touch()
+            argv = ["benchmark.py", str(root), str(wav), str(root / "out"), "--simd-mel"]
+            with (
+                patch.object(sys, "argv", argv),
+                patch("benchmark.subprocess.run") as invoke,
+                self.assertRaisesRegex(RuntimeError, "Mel execution evidence"),
+            ):
+                invoke.return_value = SimpleNamespace(
+                    stdout="MEL_OK cases=2 values=480000 exact=1\n",
+                    stderr="",
+                    returncode=0,
+                )
+                benchmark.main()
+            invoke.assert_called_once()
+
     def test_amx_frontend(self):
+        from benchmark import flags
+
         self.assertTrue(requires_amx("compare", []))
         self.assertTrue(requires_amx("run", ["--amx-attn"]))
         self.assertTrue(requires_amx("run", ["--amx-prefill-attn"]))
@@ -415,8 +509,42 @@ esac
         )
         self.assertEqual(kernel_args(["--vocab"]), ["1", "5", "vocab"])
 
+    def test_verified_decode_counts(self):
+        args = SimpleNamespace(format_draft="time", separate_draft_kv=False)
+        # Four groups, three proposals, one rejection. Seven rows are
+        # evaluated to produce six non-EOS tokens.
+        line = "VERIFY groups=4 rows=7 proposed=3 accepted=2 shared=1"
+        result = verification(line, args, 6)
+        self.assertEqual((result["verify_rows"], result["draft_accepted"]), (7, 2))
+        for bad in (
+            "", line + "\n" + line, line.replace("rows=7", "rows=6"),
+            line.replace("shared=1", "shared=0"), line.replace("accepted=2", "accepted=3"),
+            line.replace("proposed=3", "proposed=0"),
+        ):
+            with self.assertRaises(RuntimeError):
+                verification(bad, args, 6)
+        args.format_draft = None
+        with self.assertRaises(RuntimeError):
+            verification(line, args, 6)
+        self.assertFalse(verification("", args, 6))
+
+    def test_verification_kv_expansion(self):
+        args = SimpleNamespace(format_draft="time", separate_draft_kv=False, huge_kv=True)
+        line = "VERIFY groups=4 rows=7 proposed=3 accepted=2 shared=1\n"
+        stride = "KV_STRIDE initial=3584 reserved=4864\n"
+        growth = "KV_EXPAND from=3584 to=4864\n"
+        self.assertFalse(verification(line + stride, args, 6)["kv_expanded"])
+        stats = verification(line + stride + growth, args, 6)
+        self.assertTrue(stats["kv_expanded"])
+        self.assertEqual((stats["kv_initial_stride"], stats["kv_reserved_stride"]), (3584, 4864))
+        for bad in ("", stride + growth * 2, stride + growth.replace("3584", "2560"),
+                    stride.replace("3584", "5120"), stride.replace("3584", "3585")):
+            with self.assertRaisesRegex(RuntimeError, "KV stride"):
+                verification(line + bad, args, 6)
+
     def test_decode_batches_and_evidence(self):
         from argparse import ArgumentTypeError
+
         from decode_replay import replay
         from sweep import parse_config
 
@@ -471,6 +599,7 @@ esac
                 "--vnni-gqa",
                 "--vnni-decode",
                 "--simd-gelu",
+                "--simd-mel",
                 "--amx-prefill-attn",
                 "--link",
                 "recurrent",
@@ -488,13 +617,16 @@ esac
                     stdout=(
                         "GQA_OK cases=24 values=196608 \n"
                         "VNNI_GQA_OK cases=72 values=589824 \n"
-                        "VNNI_OK cases=48 values=32640 \nGELU_OK values=262144 \n"
+                        "VNNI_OK cases=96 values=126720 \nGELU_OK values=262144 \n"
+                        "MEL_OK cases=2 values=480000 exact=1\n"
+                        "AMX_SOFTMAX_OK cases=39 exact=1\n"
                         "AMX_CAUSAL_OK engine=simulation cases=12 \nAMX_OK engine=simulation "
                     ),
+                    stderr="SIMD_MEL frames=3000\n" * 2,
                     returncode=0,
                 )
                 main()
-            gqa, compact, vnni, gelu, amx, control, attention, both = [
+            gqa, compact, vnni, gelu, mel, amx, control, attention, both = [
                 c.args[0] for c in launch.call_args_list
             ]
             self.assertEqual(Path(gqa[0]).name, "moss-check-gqa")
@@ -502,6 +634,8 @@ esac
             self.assertEqual(Path(vnni[0]).name, "moss-kernel-bench")
             self.assertEqual(vnni[1], "--check-vnni")
             self.assertEqual(gelu[1], "--check-gelu")
+            self.assertEqual(mel[1], "--check-mel")
+            self.assertEqual(Path(mel[2]), root.resolve() / "models" / "mixed.gguf")
             self.assertEqual(Path(amx[0]).name, "moss-check-amx")
             for command in (control, attention, both):
                 self.assertIn("--static-kv", command)
@@ -509,6 +643,7 @@ esac
                 self.assertIn("--vnni-gqa", command)
                 self.assertIn("--vnni-decode", command)
                 self.assertIn("--simd-gelu", command)
+                self.assertIn("--simd-mel", command)
                 self.assertIn("1x8x16", command)
                 self.assertEqual(command[command.index("--group-chunks") + 1], "60")
                 self.assertEqual(command[command.index("--bwin") + 1], "2")
@@ -538,6 +673,7 @@ esac
             "max_unmatched_segments": 0,
         }
         self.assertTrue(is_hour_trial(report))
+        self.assertTrue(is_hour_trial(dict(report, target_minutes_per_hour=3.5)))
         self.assertTrue(is_hour_trial(dict(report, max_timestamp_overshoot_s=0.25)))
         legacy = dict(report, max_bad_timestamps=0)
         del legacy["max_timestamp_overshoot_s"]
@@ -627,13 +763,13 @@ esac
         paired = dict(doc, profile={"paired_gqa": True}, runs=[{"gqa_pairs": 224 * 5}])
         paired_row = dict(row, paired_gqa=True, kv="f16")
         self.assertEqual(audit(paired, paired_row), stats)
-        compressed = dict(
-            input_offsets_s=[0, 10],
-            gqa_pairs=1120,
-            vnni_gqa_pairs=1120,
-            vnni_gqa_prompt_lengths=[120, 20],
-            vnni_gqa_prompt_pairs=31360,
-        )
+        compressed = {
+            "input_offsets_s": [0, 10],
+            "gqa_pairs": 1120,
+            "vnni_gqa_pairs": 1120,
+            "vnni_gqa_prompt_lengths": [120, 20],
+            "vnni_gqa_prompt_pairs": 31360,
+        }
         cached = dict(doc, profile={"vnni_gqa": True, "paired_gqa": True}, runs=[compressed])
         cached_row = dict(paired_row, vnni_gqa=True)
         self.assertEqual(audit(cached, cached_row), stats)
@@ -645,23 +781,113 @@ esac
         vnni = dict(doc, profile={"vnni_decode": True}, runs=[{"vnni_rows": 565}])
         vnni_row = dict(row, vnni_decode=True)
         self.assertEqual(audit(vnni, vnni_row), stats)
-        flags = dict(simd_gelu=True, amx_prefill_attn=True, kv="f16", prefill=512)
-        counters = dict(
-            simd_gelu_rows=72000,
-            input_offsets_s=[0, 10],
-            amx_prefill_prompt_lengths=[136, 859],
-            amx_prefill_attention_heads=1344,
-            amx_prefill_attention_rows=445760,
+        flags = {
+            "paired_gqa": True,
+            "static_kv": True,
+            "vnni_decode": True,
+            "format_draft": "time",
+            "separate_draft_kv": False,
+            "trace_tokens": True,
+            "simd_mel": True,
+            "kv": "f16",
+        }
+        counts = {
+            "input_offsets_s": [10, 0],
+            "shared_draft_kv": True,
+            "draft_proposed": 3,
+            "draft_accepted": 2,
+            "verify_groups": 3,
+            "verify_rows": 6,
+            "gqa_pairs": 1344,
+            "vnni_rows": 678,
+            "simd_mel_frames": 6000,
+            "decode_steps": 2,
+            "slots": 2,
+            "mean_active_slots": 1.5,
+        }
+        verified = dict(
+            doc,
+            profile=flags,
+            runs=[counts],
+            windows=[dict(w, token_ids=[111] * w["generated"]) for w in doc["windows"]],
         )
+        metrics = dict(row, **flags)
+        self.assertEqual(audit(verified, metrics), stats)
+        trace = [w["token_ids"] for w in verified["windows"]]
+        metrics["raw_tokens_sha256"] = hashlib.sha256(
+            json.dumps(trace, separators=(",", ":")).encode()
+        ).hexdigest()
+        self.assertEqual(audit(verified, metrics), stats)
+        trace[0][0] += 1
+        with self.assertRaisesRegex(ValueError, "trace"):
+            audit(verified, metrics)
+        trace[0][0] -= 1
+        with self.assertRaisesRegex(ValueError, "trace"):
+            audit(dict(doc, windows=verified["windows"]), row)
+        compact_flags = dict(
+            flags, amx_prefill_attn=True, prefill=512, huge_kv=True, max_new=1024
+        )
+        compact_counts = dict(
+            counts,
+            amx_prefill_prompt_lengths=[136, 136],
+            amx_prefill_attention_heads=896,
+            amx_prefill_attention_rows=272 * 448,
+            kv_advised_bytes=2 << 20,
+            kv_initial_stride=1024,
+            kv_reserved_stride=1536,
+            kv_expanded=False,
+        )
+        compact_doc = dict(verified, profile=compact_flags, runs=[compact_counts])
+        compact_metrics = dict(metrics, **compact_flags)
+        self.assertEqual(audit(compact_doc, compact_metrics), stats)
+        for invalid in (
+            {"kv_initial_stride": 256},
+            {"kv_reserved_stride": 1280},
+            {"kv_expanded": 1},
+            {"kv_initial_stride": 1536, "kv_expanded": True},
+        ):
+            with self.assertRaisesRegex(ValueError, "KV stride"):
+                audit(
+                    dict(compact_doc, runs=[dict(compact_counts, **invalid)]), compact_metrics
+                )
+        for bad in (
+            {"verify_groups": 2},
+            {"draft_accepted": 3},
+            {"vnni_rows": 565},
+            {"decode_steps": 1},
+            {"mean_active_slots": 1.5001},
+            {"slots": 0},
+            {"gqa_pairs": 1120},
+            {"shared_draft_kv": False},
+            {"simd_mel_frames": 5999},
+            {"kv_initial_stride": 1024},
+            {"kv_expanded": True},
+            {"input_offsets_s": [0, 0]},
+            {"input_offsets_s": [10, 13]},
+        ):
+            with self.assertRaises(ValueError):
+                audit(dict(verified, runs=[dict(counts, **bad)]), metrics)
+        for invalid in ([], [False], [1, 2], [-1], None):
+            verified["windows"][0]["token_ids"] = invalid
+            with self.assertRaisesRegex(ValueError, "trace"):
+                audit(verified, metrics)
+        flags = {"simd_gelu": True, "amx_prefill_attn": True, "kv": "f16", "prefill": 512}
+        counters = {
+            "simd_gelu_rows": 72000,
+            "input_offsets_s": [0, 10],
+            "amx_prefill_prompt_lengths": [136, 859],
+            "amx_prefill_attention_heads": 1344,
+            "amx_prefill_attention_rows": 445760,
+        }
         traced = dict(doc, profile=flags, runs=[counters])
         enabled = dict(row, **flags)
         self.assertEqual(audit(traced, enabled), stats)
         for changes in (
-            dict(simd_gelu_rows=71999),
-            dict(amx_prefill_prompt_lengths=[136]),
-            dict(amx_prefill_prompt_lengths=[-1, 996]),
-            dict(amx_prefill_attention_heads=896),
-            dict(amx_prefill_attention_rows=445759),
+            {"simd_gelu_rows": 71999},
+            {"amx_prefill_prompt_lengths": [136]},
+            {"amx_prefill_prompt_lengths": [-1, 996]},
+            {"amx_prefill_attention_heads": 896},
+            {"amx_prefill_attention_rows": 445759},
         ):
             with self.assertRaises(ValueError):
                 audit(dict(traced, runs=[dict(counters, **changes)]), enabled)
@@ -891,6 +1117,13 @@ esac
         groups = [[0, 4], [1, 5], [2, 6], [3, 7]]
         self.assertEqual(choose_cores(groups, 1, 4), [0, 1, 2, 3])
         self.assertEqual(choose_cores(groups, 2, 4, True), [0, 1, 4, 5, 2, 3, 6, 7])
+        self.assertEqual(choose_cores(groups, 2, 4, True, True), list(range(8)))
+        gapped = [[2, 6], [10, 11], [12, 18], [41, 42]]
+        self.assertEqual(choose_cores(gapped, 2, 4, True, True), [2, 10, 12, 41, 6, 11, 18, 42])
+        uneven = [[0, 4], [1], [2, 6], [3]]
+        self.assertEqual(choose_cores(uneven, 2, 3, True, True), [0, 1, 4, 2, 3, 6])
+        with self.assertRaises(ValueError):
+            choose_cores(uneven, 2, 4, True, True)
         self.assertEqual(
             choose_cores([[k] for k in range(8)], 2, 4, True), list(range(8))
         )
@@ -943,6 +1176,11 @@ esac
             for workers in (1, 2, 3, 8):
                 for limit in (1, 2, 10):
                     groups = plan(len(pcm), 1, workers, limit, "activity", src)
+                    # A short tail alone is insufficient to reorder windows
+                    # when the full windows already vary widely in activity.
+                    self.assertEqual(
+                        plan(len(pcm), 1, workers, limit, "balanced", src), groups
+                    )
                     recovered = []
                     for lane in groups:
                         for group in lane:
@@ -960,6 +1198,33 @@ esac
             with self.assertRaisesRegex(ValueError, "Truncated"):
                 plan(6 * SR, 1, 2, 3, "activity", src)
             self.assertEqual(plan(3, 1, 3, 3, "activity", src), [[[(0, 3)]]])
+
+    def test_balanced_short_tail_is_last_and_preserves_pcm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = (Path(tmp) / n for n in ("input.wav", "lane.wav"))
+            # Similar duty cycles, with the first and third windows busiest.
+            pcm = np.zeros(5 * SR + 3, dtype="<i2")
+            for i, frames in enumerate((40, 35, 38, 34, 33)):
+                pcm[i * SR : i * SR + frames * (SR // 50)] = 3000 + i
+            pcm[-3:] = [-1, 3000, -123]
+            with wave.open(str(src), "wb") as f:
+                f.setparams((1, 2, SR, 0, "NONE", ""))
+                f.writeframes(pcm.tobytes())
+            lanes = plan(len(pcm), 1, 2, 2, "balanced", src)
+            order = [[a // SR for group in lane for a, _ in group] for lane in lanes]
+            self.assertEqual(order, [[1, 3, 4], [0, 2, 5]])
+            for lane in lanes:
+                for group in lane:
+                    path = worker_input(src, dst, group, len(pcm))
+                    with wave.open(str(path), "rb") as f:
+                        for a, b in group:
+                            self.assertEqual(f.readframes(b - a), pcm[a:b].tobytes())
+                        self.assertFalse(f.readframes(1))
+            for n, workers in ((5 * SR, 2), (4 * SR + 20, 2), (len(pcm), 3), (len(pcm), 1)):
+                self.assertEqual(
+                    plan(n, 1, workers, 3, "balanced", src),
+                    plan(n, 1, workers, 3, "activity", src),
+                )
 
     def test_partial_wav(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1019,6 +1284,25 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
                 [(120 * SR, 180 * SR), (240 * SR, int(242.125 * SR))],
                 args,
             )
+
+        args.simd_mel = True
+        with self.assertRaisesRegex(RuntimeError, "Mel"):
+            parse(log)
+        self.assertEqual(parse(log + "SIMD_MEL frames=3000\n" * 3)[1]["simd_mel_frames"], 9000)
+        args.simd_mel = False
+        args.trace_tokens = True
+        with self.assertRaisesRegex(RuntimeError, "trace"):
+            parse(log)
+        original = chunks
+        chunks = json.dumps([
+            dict(chunk, token_ids=[7] * count)
+            for chunk, count in zip(json.loads(chunks), (23, 0))
+        ])
+        self.assertEqual([len(chunk["token_ids"]) for chunk in parse(log)[0]], [23, 0])
+        args.trace_tokens = False
+        with self.assertRaisesRegex(RuntimeError, "Unexpected token trace"):
+            parse(log)
+        chunks = original
 
         parsed, stats = parse(log)
         self.assertEqual([c["offset"] for c in parsed], [120, 240])
@@ -1131,12 +1415,12 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
         from meeting_report import deletion_groups
 
         ref = [
-            dict(start=2, end=3, speaker="A", text="four"),
-            dict(start=1, end=2, speaker="B", text="three"),
-            dict(start=0, end=2, speaker="A", text="one two"),
+            {"start": 2, "end": 3, "speaker": "A", "text": "four"},
+            {"start": 1, "end": 2, "speaker": "B", "text": "three"},
+            {"start": 0, "end": 2, "speaker": "A", "text": "one two"},
         ]
         groups = deletion_groups(ref, [ref[-1]])
-        self.assertEqual(groups["overlap"], dict(units=3, deletions=1, percent=33.333))
+        self.assertEqual(groups["overlap"], {"units": 3, "deletions": 1, "percent": 33.333})
         self.assertEqual(groups["solo"]["deletions"], 1)
         self.assertEqual(groups["short"]["deletions"], 2)
         self.assertEqual(groups["long"]["deletions"], 0)
@@ -1155,10 +1439,10 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
                 '    xmin = 0\n    xmax = 1.5\n'
                 '    text = "hello [noise] [inaudible 0:00:01.22] [world]"\n'
             )
-            seg = dict(
-                start=0, end=2, speaker="one", local_speaker="private",
-                chunk=0, text="hello world",
-            )
+            seg = {
+                "start": 0, "end": 2, "speaker": "one", "local_speaker": "private",
+                "chunk": 0, "text": "hello world",
+            }
             doc = {
                 "audio_seconds": 3,
                 "segments": [seg, dict(seg, start=2, end=3, text="tail")],
@@ -1269,6 +1553,22 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
             self.assertEqual(baseline[0], baseline[4])
             self.assertNotEqual(baseline[0], baseline[1])
 
+            # A worker finishes non-adjacent windows in scheduling order.
+            # Reassemble features before any chronological matching.
+            cam = Fake()
+            early = [chunks[i] for i in (4, 2, 0)]
+            ready = dict(zip((4, 2, 0), cam.extract_windows(src, early, 2), strict=True))
+            for mode in ("online", "offline", "recurrent"):
+                with self.subTest(mode=mode):
+                    full = cam.link(src, chunks, mode=mode)
+                    with patch.object(cam, "extract", wraps=cam.extract) as extract:
+                        self.assertEqual(
+                            full,
+                            cam.link(src, chunks, mode=mode, workers=3, prepared=ready),
+                        )
+                        self.assertEqual(extract.call_count, 2)
+                    self.assertEqual(set(ready), {4, 2, 0})
+
     @unittest.skipUnless(
         find_spec("rapidfuzz") and find_spec("scipy"), "Scoring extras required"
     )
@@ -1281,9 +1581,59 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
                 path.mkdir()
                 (path / "plan.json").write_text(json.dumps({"audio_sha256": digit * 64}))
                 (path / "measurements.jsonl").write_text("")
-            with patch("choose_meeting.review", return_value=[]):
-                with self.assertRaisesRegex(ValueError, "different audio"):
-                    compare([a, b], None)
+            with (
+                patch("choose_meeting.review", return_value=[]),
+                self.assertRaisesRegex(ValueError, "different audio"),
+            ):
+                compare([a, b], None)
+
+    @unittest.skipUnless(
+        find_spec("rapidfuzz") and find_spec("scipy"), "Scoring extras required"
+    )
+    def test_strict_meeting_comparison(self):
+        from choose_meeting import compare
+
+        score = {
+            "integrity": True,
+            "count_matches": True,
+            "mutual_best_speakers": 2,
+            "time_matched_speakers": 2,
+            "ref_speakers": 2,
+        }
+        doc = {
+            "profile": {"trace_tokens": True},
+            "segments": [{"speaker": "S01"}],
+            "windows": [{"offset": 0, "duration": 10, "token_ids": [23, 9]}],
+            "timestamp_anomalies": [],
+        }
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("choose_meeting.review", return_value=[]),
+            patch("choose_meeting.evaluate", return_value=score),
+            patch("choose_meeting.choose", return_value=None),
+        ):
+            d = Path(tmp)
+            (d / "plan.json").write_text(json.dumps({"audio_sha256": "b" * 64}))
+            (d / "measurements.jsonl").write_text(
+                "\n".join(json.dumps({"config": "1x8x16", "trial": i}) for i in (1, 2))
+            )
+            (d / "1x8x16-0.json").write_text(json.dumps(doc))
+            trial = d / "1x8x16-1.json"
+            trial.write_text(json.dumps(doc))
+            self.assertTrue(compare([d], None, require_identical=True)["identical_outputs"])
+            score["count_matches"] = False
+            with self.assertRaisesRegex(ValueError, "speaker"):
+                compare([d], None, require_identical=True)
+            score["count_matches"] = True
+            for change in (
+                {"profile": {"trace_tokens": False}},
+                {"windows": [dict(doc["windows"][0], token_ids=[23, 10])]},
+                {"segments": [{"speaker": "S02"}]},
+                {"timestamp_anomalies": [{"end": 10.2}]},
+            ):
+                trial.write_text(json.dumps(dict(doc, **change)))
+                with self.assertRaises(ValueError):
+                    compare([d], None, require_identical=True)
 
     @unittest.skipUnless(
         find_spec("rapidfuzz") and find_spec("scipy"), "Scoring extras required"
@@ -1291,12 +1641,12 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
     def test_meeting_selection_checks_all_repeats_and_speaker_counts(self):
         from choose_meeting import choose
 
-        base = dict(
-            audio_s=720, annotated_s=710, units=1200, input_group=1,
-            config="2x4x8", chunk_seconds=30, edits=20, speaker_edits=24,
-            der_error_s=12, outer_wall_s=100, count_matches=True, integrity=True,
-            time_matched_speakers=3, ref_speakers=3,
-        )
+        base = {
+            "audio_s": 720, "annotated_s": 710, "units": 1200, "input_group": 1,
+            "config": "2x4x8", "chunk_seconds": 30, "edits": 20, "speaker_edits": 24,
+            "der_error_s": 12, "outer_wall_s": 100, "count_matches": True, "integrity": True,
+            "time_matched_speakers": 3, "ref_speakers": 3,
+        }
         better = dict(base, input_group=2, chunk_seconds=60, edits=16, outer_wall_s=120)
         self.assertEqual(choose([base, better])["chunk_seconds"], 60)
         equal = dict(base, input_group=3, outer_wall_s=99)
@@ -1321,17 +1671,17 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
     def test_meeting_selection_checks_unannotated_tail_and_raw_counts(self):
         from choose_meeting import evaluate
 
-        profile = dict(
-            audio_s=3, chunk_seconds=3, chunks=1, complete_eos=1, segments=2,
-            generated=10, output_speakers=2, speaker_link="test.onnx", bad_timestamps=0,
-            dropped_segments=0, unmatched_segments=0, empty_chunks=0,
-        )
-        seg = dict(start=0, end=1, speaker="A", text="word", local_speaker="A", chunk=0)
+        profile = {
+            "audio_s": 3, "chunk_seconds": 3, "chunks": 1, "complete_eos": 1, "segments": 2,
+            "generated": 10, "output_speakers": 2, "speaker_link": "test.onnx", "bad_timestamps": 0,
+            "dropped_segments": 0, "unmatched_segments": 0, "empty_chunks": 0,
+        }
+        seg = {"start": 0, "end": 1, "speaker": "A", "text": "word", "local_speaker": "A", "chunk": 0}
         segments = [seg, dict(seg, start=2, end=3, speaker="B", local_speaker="B")]
-        doc = dict(
-            audio_seconds=3, segments=segments, timestamp_anomalies=[], profile=profile,
-            windows=[dict(offset=0, duration=3, generated=10)],
-        )
+        doc = {
+            "audio_seconds": 3, "segments": segments, "timestamp_anomalies": [], "profile": profile,
+            "windows": [{"offset": 0, "duration": 3, "generated": 10}],
+        }
         row = dict(profile, outer_wall_s=0.8, segments_sha256=hashlib.sha256(
             json.dumps(segments, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest())

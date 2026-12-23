@@ -12,6 +12,12 @@ import sys
 from pathlib import Path
 
 
+def token_digest(windows):
+    """Digest raw IDs in window order before parsing or speaker linking."""
+    ids = [w["token_ids"] for w in windows]
+    return hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode()).hexdigest()
+
+
 def audit(meeting, measurement):
     """Check the output against its measurement, then summarize timeline gaps."""
     segments = meeting["segments"]
@@ -46,22 +52,108 @@ def audit(meeting, measurement):
         or sum(w["generated"] for w in windows) != measurement["generated"]
     ):
         raise ValueError("Output does not match measurement")
+    profile, runs = meeting.get("profile", {}), meeting.get("runs", [])
+    for key in ("format_draft", "separate_draft_kv", "trace_tokens", "huge_kv", "max_new"):
+        if measurement.get(key) != profile.get(key):
+            raise ValueError("Inconsistent draft configuration")
+    huge = bool(profile.get("huge_kv"))
+    if huge and (
+        not all(profile.get(k) for k in ("paired_gqa", "static_kv", "amx_prefill_attn"))
+        or profile.get("vnni_gqa")
+    ):
+        raise ValueError("Incompatible huge KV configuration")
+    for run in runs:
+        advised = run.get("kv_advised_bytes")
+        if (not huge and advised is not None) or (
+            huge and (type(advised) is not int or advised < 0 or advised % (2 << 20))
+        ):
+            raise ValueError("Invalid KV huge page hint")
+        if any(k in run for k in ("kv_initial_stride", "kv_reserved_stride", "kv_expanded")):
+            initial, reserved = run.get("kv_initial_stride"), run.get("kv_reserved_stride")
+            expanded = run.get("kv_expanded")
+            if huge and profile.get("format_draft"):
+                prompt = 128 + 14 * size
+                budget = profile.get("max_new")
+                if not (
+                    type(budget) is int and budget > 0
+                    and type(initial) is type(reserved) is int
+                    and prompt <= initial <= reserved and initial % 256 == 0
+                    and reserved == (prompt + budget + 255) // 256 * 256
+                    and type(expanded) is bool and (not expanded or initial < reserved)
+                ):
+                    raise ValueError("Invalid verification KV stride")
+            elif initial is not None or reserved is not None or expanded is not False:
+                raise ValueError("Unexpected verification KV stride")
+    if profile.get("trace_tokens"):
+        for window in windows:
+            ids = window.get("token_ids")
+            if not isinstance(ids, list) or len(ids) != window["generated"] or any(
+                type(token) is not int or token < 0 for token in ids
+            ):
+                raise ValueError("Incomplete token trace")
+        if "raw_tokens_sha256" in measurement and token_digest(windows) != measurement["raw_tokens_sha256"]:
+            raise ValueError("Token trace differs from measurement")
+    elif "raw_tokens_sha256" in measurement or any("token_ids" in window for window in windows):
+        raise ValueError("Unexpected token trace")
+    evaluated = measurement["generated"]
+    draft = profile.get("format_draft")
+    if not draft and profile.get("separate_draft_kv"):
+        raise ValueError("Separate KV scans need format verification")
+    if draft:
+        if (
+            not all(profile.get(k) for k in ("paired_gqa", "vnni_decode", "static_kv"))
+            or profile.get("vnni_gqa")
+            or draft not in ("tags", "time")
+        ):
+            raise ValueError("Incompatible verification layout")
+        generated = {w["offset"]: w["generated"] for w in windows}
+        for run in runs:
+            outputs = 0
+            for offset in run["input_offsets_s"]:
+                if offset not in generated:
+                    raise ValueError("Unknown or repeated verification window")
+                outputs += generated.pop(offset)
+            proposed = run["draft_proposed"]
+            accepted = run["draft_accepted"]
+            groups = run["verify_groups"]
+            rows = run["verify_rows"]
+            steps = run.get("decode_steps")
+            slots = run.get("slots")
+            if (
+                any(type(v) is not int for v in (accepted, proposed, groups, rows, steps, slots))
+                or slots < 1
+                or not (0 <= steps <= groups <= steps * slots)
+                or rows > steps * 32
+                or not math.isclose(
+                    run.get("mean_active_slots", -1), groups / steps if steps else 0, abs_tol=0.000051
+                )
+                or not (0 <= accepted <= proposed <= 3 * groups)
+                or groups + proposed != rows
+                or outputs != groups + accepted
+                or run["shared_draft_kv"] != (not profile["separate_draft_kv"])
+                or run["gqa_pairs"] != rows * 224 or run["vnni_rows"] != rows * 113
+            ):
+                raise ValueError("Inconsistent verification counters")
+            evaluated += proposed - accepted
+        if generated:
+            raise ValueError("Missing verification windows")
+    elif any("verify_rows" in run for run in runs):
+        raise ValueError("Unexpected verification counters")
     paired = bool(measurement.get("paired_gqa"))
     if (
         paired != bool(meeting.get("profile", {}).get("paired_gqa"))
         or (paired and measurement.get("kv") != "f16")
         or sum(r.get("gqa_pairs", 0) for r in meeting.get("runs", []))
-        != (measurement["generated"] * 28 * 8 if paired else 0)
+        != (evaluated * 28 * 8 if paired else 0)
     ):
         raise ValueError("Inconsistent paired GQA execution")
     vnni = bool(measurement.get("vnni_decode"))
     if (
         vnni != bool(meeting.get("profile", {}).get("vnni_decode"))
         or sum(r.get("vnni_rows", 0) for r in meeting.get("runs", []))
-        != (measurement["generated"] * 113 if vnni else 0)
+        != (evaluated * 113 if vnni else 0)
     ):
         raise ValueError("Inconsistent VNNI decode execution")
-    profile, runs = meeting.get("profile", {}), meeting.get("runs", [])
     compact = bool(measurement.get("vnni_gqa"))
     if (
         compact != bool(profile.get("vnni_gqa"))
@@ -83,6 +175,12 @@ def audit(meeting, measurement):
             raise ValueError("Inconsistent VNNI GQA execution")
     gelu = bool(measurement.get("simd_gelu"))
     frames = sum(math.ceil(w["duration"] / 30) for w in windows) * 1500
+    mel = bool(measurement.get("simd_mel"))
+    if (
+        mel != bool(profile.get("simd_mel"))
+        or sum(r.get("simd_mel_frames", 0) for r in runs) != (frames * 2 if mel else 0)
+    ):
+        raise ValueError("Inconsistent SIMD Mel execution")
     if (
         gelu != bool(profile.get("simd_gelu"))
         or sum(r.get("simd_gelu_rows", 0) for r in runs) != (frames * 24 if gelu else 0)
@@ -219,11 +317,16 @@ def review(folder, number):
             "speaker_link",
             "schedule",
             "chunk_seconds",
+            "max_new",
             "kv",
             "static_kv",
+            "huge_kv",
             "paired_gqa",
             "vnni_gqa",
             "vnni_decode",
+            "format_draft",
+            "separate_draft_kv",
+            "trace_tokens",
             "group_chunks",
             "int8_encoder",
             "head_attn",
@@ -232,6 +335,7 @@ def review(folder, number):
             "amx_prefill",
             "amx_attn",
             "amx_prefill_attn",
+            "simd_mel",
             "simd_gelu",
             "simulate_amx",
             "repack",
@@ -265,6 +369,8 @@ def review(folder, number):
             "time_margin_s": None if simulated else round(limit - max(times), 4),
             "rtf": None if simulated else round(median / duration, 6),
             "unique_outputs": len({r["segments_sha256"] for r in rows}),
+            "unique_token_traces": len({r["raw_tokens_sha256"] for r in rows})
+            if all("raw_tokens_sha256" in r for r in rows) else None,
             "min_last_end_s": min(r["last_end_s"] for r in rows),
             "min_union_s": min(r["union_s"] for r in rows),
             "min_speakers": min(r["output_speakers"] or 0 for r in rows),

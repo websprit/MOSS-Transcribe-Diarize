@@ -1,8 +1,10 @@
 #pragma once
 #include "amx_projection.hpp"
 #ifdef MTD_AMX_AVAILABLE
+#include "cpu_pack.hpp"
 #include <cstdio>
 #include <unordered_map>
+#include <vector>
 
 namespace mtd_cpu::tiles {
 // A second, expansion-friendly copy of the large projections. Decode continues
@@ -15,20 +17,27 @@ class Stage {
   public:
     template <typename Lookup>
     Stage(const char *stage, const char *mode, int layers, std::initializer_list<const char *> suffixes,
-          Lookup get)
+          Lookup get, int threads)
         : name(stage), precision(mode) {
         auto f = format(mode);
         std::string prefix = name == "encoder" ? "enc.blk." : "qwen3.blk.";
+        std::vector<const ggml_tensor *> source;
         for (int l = 0; l < layers; ++l) {
             for (auto *suffix : suffixes) {
                 auto key = prefix + std::to_string(l) + "." + suffix;
                 auto *w = get(key);
                 if (!w || w->view_src || key != w->name)
                     throw std::invalid_argument("missing fused AMX matrix " + key);
-                auto projection = std::make_unique<Projection>(w, f);
-                resident += projection->bytes();
-                projections.emplace(key, std::move(projection));
+                source.push_back(w);
             }
+        }
+        std::vector<std::unique_ptr<Projection>> packed(source.size());
+        moss_cpu::pack_matrices(source.size(), threads, [&](size_t i) {
+            packed[i] = std::make_unique<Projection>(source[i], f);
+        });
+        for (size_t i = 0; i < packed.size(); ++i) {
+            resident += packed[i]->bytes();
+            projections.emplace(source[i]->name, std::move(packed[i]));
         }
     }
     ggml_tensor *run(ggml_context *ctx, ggml_tensor *weight, ggml_tensor *value) const {

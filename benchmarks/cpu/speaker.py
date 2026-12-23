@@ -149,15 +149,8 @@ class CamPlus:
             features[label] = (unit(np.sum(vectors, axis=0)), len(speech) / SR)
         return features
 
-    def link(
-        self,
-        wav_path,
-        chunks,
-        mode="online",
-        similarity=0.55,
-        min_seconds=5.0,
-        workers=1,
-    ):
+    def extract_windows(self, wav_path, chunks, workers):
+        """Extract independent voice features in the order supplied."""
         result = []
         if workers < 1:
             raise ValueError("At least one feature worker is required")
@@ -189,6 +182,31 @@ class CamPlus:
                             pool.submit(self.extract, read(chunk), chunk["segments"])
                         )
                     result.extend(job.result() for job in pending)
+        return result
+
+    def link(
+        self,
+        wav_path,
+        chunks,
+        mode="online",
+        similarity=0.55,
+        min_seconds=5.0,
+        workers=1,
+        *,
+        prepared=None,
+    ):
+        if prepared:
+            # Speaker assignment still sees the full recording in original
+            # chronological order. Only stateless voice features are reused.
+            missing = [c for c in chunks if c["offset"] not in prepared]
+            fresh = self.extract_windows(wav_path, missing, workers)
+            features = dict(prepared)
+            features.update(
+                (c["offset"], f) for c, f in zip(missing, fresh, strict=True)
+            )
+            result = [features[c["offset"]] for c in chunks]
+        else:
+            result = self.extract_windows(wav_path, chunks, workers)
         if mode in ("offline", "recurrent"):
             return cluster(result, similarity, min_seconds, recurrent=mode == "recurrent")
         if mode != "online":
