@@ -20,6 +20,8 @@ LONG_MATCH = 0.36
 SHORT_MATCH = 0.15
 PRIMARY_SECONDS = 2.0
 MAX_SHORT_CANDIDATES = 3072  # Match the service's quadratic workspace limit.
+MAX_TURN_CHECKS = 64  # Only re-encode a bounded set of isolated phrases.
+TURN_LEAD = 0.10
 # Maximum cosine loss to reconsider a duplicate, and the minimum lead
 # over the next correction. Never force a one-to-one match within a window.
 MAX_REASSIGN_LOSS = 0.10
@@ -148,6 +150,9 @@ class CamPlus:
             features = features[:, 0]
         return unit(self.session.run(None, {self.name: features})[0][0])
 
+    def encode_speech(self, speech):
+        return unit(np.sum([self.encode(w) for w in windows(speech)], axis=0))
+
     def extract(self, pcm, segments):
         spans = defaultdict(list)
         for s in segments:
@@ -162,8 +167,7 @@ class CamPlus:
             # The actual duration below keeps the reply out of the anchors.
             if not len(speech):
                 continue
-            vectors = [self.encode(w) for w in windows(speech)]
-            features[label] = (unit(np.sum(vectors, axis=0)), len(speech) / SR)
+            features[label] = (self.encode_speech(speech), len(speech) / SR)
         return features
 
     def extract_windows(self, wav_path, chunks, workers):
@@ -212,6 +216,11 @@ class CamPlus:
         *,
         prepared=None,
     ):
+        """Return one map per window, keyed by the decoder's local labels.
+
+        In recurrent mode, an integer key overrides a single segment by
+        its zero-based position. The decoder's original labels stay intact.
+        """
         if prepared:
             # Speaker assignment still sees the full recording in original
             # chronological order. Only stateless voice features are reused.
@@ -224,10 +233,20 @@ class CamPlus:
             result = [features[c["offset"]] for c in chunks]
         else:
             result = self.extract_windows(wav_path, chunks, workers)
-        if mode in ("offline", "recurrent"):
-            return cluster(
-                result, similarity, min_seconds, recurrent=mode == "recurrent", chunks=chunks
-            )
+        if mode == "offline":
+            return cluster(result, similarity, min_seconds, chunks=chunks)
+        if mode == "recurrent":
+            links = cluster(result, similarity, min_seconds, recurrent=True, chunks=chunks)
+            def encode_turn(w, a, b):
+                with wave.open(str(wav_path), "rb") as audio:
+                    audio.setpos(round(chunks[w]["offset"] * SR) + a)
+                    pcm = np.frombuffer(audio.readframes(b - a), dtype="<i2")
+                if len(pcm) != b - a:
+                    raise ValueError("Incomplete CAM++ turn")
+                return self.encode_speech(pcm)
+
+            recover_mixed_turn(result, chunks, links, encode_turn, similarity, min_seconds)
+            return links
         if mode != "online":
             raise ValueError("Unknown speaker linking mode")
         tracker = Tracker()
@@ -514,13 +533,15 @@ def resolve_duplicate_anchors(
     return assigned
 
 
-def protect_similar_guest(samples, windows, labels, centers, mapping, assigned, similarity):
-    """Check a singleton against a pair known to speak separately.
+def protect_similar_guest(
+    samples, windows, labels, centers, mapping, assigned, similarity, replies
+):
+    """Check a singleton against independent evidence from another window.
 
     In a room with similar voices even different people can easily clear
     the usual cosine cutoff. Require one reliable local anchor for every
-    recurring person and just one extra. A missing resident, competing
-    claims or a disagreement between local and global matches is ambiguous.
+    recurring person and just one extra. A short return can identify that
+    extra without being long enough to vote in the initial clustering.
     """
     if np.array_equal(labels, assigned):
         return
@@ -531,9 +552,20 @@ def protect_similar_guest(samples, windows, labels, centers, mapping, assigned, 
         if labels[i] == track:
             seen[track].add(window)
     tracks = set(assigned)
-    if len(tracks) < 2 or any(len(seen[t]) < 2 for t in tracks):
+    if any(len(seen[t]) < 2 for t in tracks):
         return
+    # Compare each reply with the original residents and all anchors in
+    # its own window. A split of a known voice cannot confirm a new one.
+    evidence = []
+    if 0 < len(replies) <= MAX_SHORT_CANDIDATES:
+        active = centers[sorted(tracks)]
+        for window, x in replies:
+            best = max(similarity, np.max(active @ x))
+            for j in groups.get(window, ()):
+                best = max(best, samples[j] @ x)
+            evidence.append((window, x, best))
     pick = None
+    confirmed = []
     for members in groups.values():
         if len(members) != len(tracks) + 1:
             continue
@@ -551,6 +583,11 @@ def protect_similar_guest(samples, windows, labels, centers, mapping, assigned, 
         others = tracks - {target}
         gap = MIN_REASSIGN_LEAD
         if any(
+            window != windows[i] and x @ guest >= max(best, direct) + gap
+            for window, x, best in evidence
+        ):
+            confirmed.append(i)
+        if any(
             samples[core[t]] @ guest > direct - gap or centers[t] @ guest > overall - gap
             for t in others
         ):
@@ -566,6 +603,9 @@ def protect_similar_guest(samples, windows, labels, centers, mapping, assigned, 
             if pick is not None:
                 return  # Never choose between candidates by input order.
             pick = i
+    # An independent pair of long voices has priority over a short reply.
+    if pick is None and len(confirmed) == 1:
+        pick = confirmed[0]
     if pick is not None:
         assigned[pick] = labels[pick]
 
@@ -616,6 +656,91 @@ def recover_short_speakers(items, anchors, centers, assigned, similarity, min_se
                 assigned[i] = len(centers) + row.argmax()
 
 
+def isolated_turns(chunk):
+    """Return clean, non-overlapping turns with a 100 ms guard on both sides."""
+    spans = [
+        (round(max(0, s["start"]) * SR), round(min(chunk["duration"], s["end"]) * SR))
+        for s in chunk["segments"]
+    ]
+    return [
+        (chunk["segments"][i]["speaker"], i, a, b)
+        for i, (a, b) in enumerate(spans)
+        if b - a >= PRIMARY_SECONDS * SR
+        and all(
+            j == i or a >= end + SR // 10 or b + SR // 10 <= start
+            for j, (start, end) in enumerate(spans)
+        )
+    ]
+
+
+def recover_mixed_turn(features, chunks, links, encode, similarity, min_seconds):
+    """Look for a second appearance hidden inside a resident's local ID.
+
+    Require a single isolated reply that has no good acoustic match, yet
+    was folded into an already present resident. Check only isolated turns
+    of that same resident elsewhere. One unambiguous pair must beat every
+    anchor and supply enough actual speech for an independent identity.
+    """
+    if len(chunks) < 2:
+        return
+    groups = defaultdict(list)
+    anchors, replies = [], []
+    for w, row in enumerate(features):
+        for k, (x, seconds) in row.items():
+            track = links[w][k]
+            if seconds >= min_seconds:
+                groups[w, track].append(x)
+                anchors.append((w, k, x, seconds, track))
+            elif seconds >= PRIMARY_SECONDS:
+                replies.append((w, k, x, seconds, track))
+    if len(anchors) < 2 or not 0 < len(replies) <= MAX_SHORT_CANDIDATES:
+        return
+    vectors = np.stack([a[2] for a in anchors])
+    clean = {}
+
+    def turns(w):
+        if w not in clean:
+            clean[w] = isolated_turns(chunks[w])
+        return clean[w]
+
+    match = None
+    checks = 0
+    for w, local, reply, seconds, track in replies:
+        own = groups[w, track]
+        if len(own) != 1 or np.max(vectors @ reply) >= similarity:
+            continue
+        if sum(s["speaker"] == local for s in chunks[w]["segments"]) != 1:
+            continue
+        if not any(label == local for label, *_ in turns(w)):
+            continue
+        for v, label, parent, duration, other in anchors:
+            if w == v or track != other or len(groups[v, other]) != 1:
+                continue
+            if parent @ own[0] < similarity:
+                continue
+            for k, pos, a, b in turns(v):
+                length = b - a
+                if (
+                    k != label
+                    or round(duration * SR) - length < min_seconds * SR
+                    or round(seconds * SR) + length < min_seconds * SR
+                ):
+                    continue  # Both identities must retain enough speech.
+                checks += 1
+                if checks > MAX_TURN_CHECKS:
+                    return  # Never pick a winner based on enumeration order.
+                phrase = encode(v, a, b)
+                best = max(similarity, np.max(vectors @ phrase))
+                if phrase @ reply >= best + TURN_LEAD:
+                    if match is not None:
+                        return
+                    match = w, local, v, pos
+    if match is not None:
+        w, local, v, pos = match
+        count = len({name for row in links for name in row.values()})
+        links[w][local] = links[v][pos] = f"S{count + 1:02d}"
+
+
 def overlapping_anchors(segments, local, anchors):
     """Tracks already speaking for most of an isolated short response."""
     own = [s for s in segments if s["speaker"] == local]
@@ -660,7 +785,10 @@ def cluster(features, similarity=0.55, min_seconds=5.0, *, recurrent=False, chun
         assigned = resolve_duplicate_anchors(
             samples, durations, windows, labels, centers, mapping, similarity
         )
-        protect_similar_guest(samples, windows, labels, centers, mapping, assigned, similarity)
+        replies = [(w, v) for w, _, v, t in items if PRIMARY_SECONDS <= t < min_seconds]
+        protect_similar_guest(
+            samples, windows, labels, centers, mapping, assigned, similarity, replies
+        )
         labels = assigned
     # A singleton already matched to a recurring speaker must not compete
     # as a separate prototype for short turns.

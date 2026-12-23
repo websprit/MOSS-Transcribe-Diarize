@@ -718,7 +718,9 @@ def merge(chunks, links, anomalies=None):
                 counters["unmatched_segments"] += int(local not in mapping)
                 # Keep incomplete mappings local. Assigning a missing ID to
                 # the first participant silently merges unrelated speakers.
-                speaker = mapping.get(local, f"C{idx:04d}-{local}")
+                # A confirmed guest may share one local label with a
+                # resident. Only that individual turn has a position key.
+                speaker = mapping.get(pos, mapping.get(local, f"C{idx:04d}-{local}"))
             segments.append(
                 {
                     "chunk": idx,

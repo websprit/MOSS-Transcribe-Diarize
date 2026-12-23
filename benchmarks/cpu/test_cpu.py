@@ -1835,10 +1835,10 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
         guest = np.array([0.6, -0.8])
         # A and B repeatedly speak separately at cosine 0.8. C is only
         # 0.6 from A, still above the usual threshold for merging a split.
-        for windows in (2, 3, 6):
-            for index in range(windows):
+        for window_count in (2, 3, 6):
+            for index in range(window_count):
                 for first in (False, True):
-                    rows = [{"a": a, "b": b} for _ in range(windows)]
+                    rows = [{"a": a, "b": b} for _ in range(window_count)]
                     extra = {"x": (guest, 6)}
                     row = rows[index]
                     rows[index] = extra | row if first else row | extra
@@ -1853,6 +1853,55 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
         pair = {"a": a, "b": b}
         links = cluster([pair, pair, {"x": (guest, 6), "b": b}], recurrent=True)
         self.assertEqual(links[2]["x"], links[0]["a"])
+
+    def test_short_return_confirms_one_long_guest_turn(self):
+        # The two resident samples score 0.54 against the guest, yet
+        # their normalized mean scores 0.60. The second guest turn is
+        # independently distinctive but too short to be an anchor.
+        a, b, c, d = np.eye(4)
+        first, second = (0.9 * a + sign * np.sqrt(0.19) * b for sign in (1, -1))
+        guest = 0.6 * a + 0.8 * d
+        for seconds in (2.0, 3.5, 4.9):
+            x = {"a": (first, 7), "b": (c, 8), "g": (guest, 5)}
+            y = {"b": (guest, seconds), "a": (c, 8), "g": (second, 7)}
+            for reverse in (False, True):
+                left, right = cluster([y, x] if reverse else [x, y], recurrent=True)
+                if reverse:
+                    left, right = right, left
+                self.assertEqual(len(set(left.values())), 3)
+                self.assertEqual(left["g"], right["b"])
+                self.assertEqual(left["b"], right["a"])
+                self.assertEqual(left["a"], right["g"])
+        # A single recurring resident can also have a short-lived guest.
+        left, right = cluster(
+            [
+                {"a": (first, 7), "g": (guest, 6)},
+                {"b": (guest, 3), "a": (second, 7)},
+            ],
+            recurrent=True,
+        )
+        self.assertNotEqual(left["a"], left["g"])
+        self.assertEqual(left["g"], right["b"])
+        self.assertEqual(left["a"], right["a"])
+
+    def test_guest_confirmation_needs_a_distinct_independent_reply(self):
+        a, b, c, d = np.eye(4)
+        first, second = (0.9 * a + sign * np.sqrt(0.19) * b for sign in (1, -1))
+        guest = 0.6 * a + 0.8 * d
+        x = {"a": (first, 7), "b": (c, 8), "g": (guest, 6)}
+        y = {"a": (second, 7), "b": (c, 8)}
+        for where, reply, seconds in [
+            (0, guest, 3),  # two local labels in a single window
+            (1, guest, 1.9),
+            (1, a, 3),  # a returning resident
+            (1, (guest + c) / np.sqrt(2), 3),  # tied with another resident
+            (1, b, 3),  # no match
+        ]:
+            rows = [x.copy(), y.copy()]
+            rows[where]["short"] = reply, seconds
+            links = cluster(rows, recurrent=True)
+            self.assertEqual(links[0]["g"], links[0]["a"])
+            self.assertEqual(len({v for row in links for v in row.values()}), 2)
 
     def test_no_extra_identity_for_a_tied_or_strong_split(self):
         pair = {"a": (np.array([1.0, 0.0]), 9), "b": (np.array([0.8, 0.6]), 8)}
@@ -1961,9 +2010,85 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
         self.assertEqual(linked[2]["a"], linked[0]["b"])
         self.assertNotEqual(linked[2]["a"], linked[0]["a"])
         # An incomplete external mapping must never silently credit S01.
-        turns, flags = merge([dict(offset=0, duration=1, segments=[reply])], [{}])
+        turns, flags = merge([{"offset": 0, "duration": 1, "segments": [reply]}], [{}])
         self.assertEqual(flags["unmatched_segments"], 1)
         self.assertEqual(turns[0]["speaker"], "C0000-a")
+
+    def test_isolated_reply_recovers_one_turn_inside_a_mixed_label(self):
+        a, b = np.eye(2)
+        guest = 0.45 * a + np.sqrt(1 - 0.45**2) * b
+
+        class Fake(CamPlus):
+            def __init__(self):
+                pass
+
+            def encode(self, pcm):
+                return guest if pcm[0] else a
+
+        def segment(label, start, end):
+            return {"speaker": label, "start": start, "end": end, "text": str(start)}
+
+        # The decoder put the first guest turn on a resident's track.
+        # The next window gives the same guest a separate but short label.
+        long = segment("a", 0, 7)
+        mixed = segment("a", 8, 11)
+        reply = segment("b", 8, 11)
+        chunks = [
+            {"offset": 0, "duration": 12, "segments": [long, mixed]},
+            {"offset": 12, "duration": 12, "segments": [long, reply]},
+        ]
+        prepared = {0: {"a": (a, 10)}, 12: {"a": (a, 7), "b": (guest, 3)}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "turns.wav"
+            for distinct in (True, False):
+                pcm = np.zeros(24 * SR, dtype="<i2")
+                if distinct:
+                    pcm[8 * SR : 11 * SR] = 1
+                with wave.open(str(path), "wb") as audio:
+                    audio.setparams((1, 2, SR, 0, "NONE", ""))
+                    audio.writeframes(pcm.tobytes())
+                links = Fake().link(path, chunks, prepared=prepared)
+                turns, flags = merge(chunks, links)
+                self.assertEqual(flags["unmatched_segments"], 0)
+                self.assertEqual([s["local_speaker"] for s in turns], list("aaab"))
+                self.assertEqual([s["start"] for s in turns], [0, 8, 12, 20])
+                self.assertEqual([s["text"] for s in turns], ["0", "8", "0", "8"])
+                self.assertEqual(turns[0]["speaker"], turns[2]["speaker"])
+                self.assertEqual(turns[1]["speaker"], turns[3]["speaker"])
+                self.assertEqual(turns[0]["speaker"] != turns[1]["speaker"], distinct)
+
+    def test_mixed_track_review_rejects_overlap_ambiguity_and_partial_scans(self):
+        from speaker import recover_mixed_turn
+
+        a, b = np.eye(2)
+        guest = 0.45 * a + np.sqrt(1 - 0.45**2) * b
+        first = {"speaker": "a", "start": 0, "end": 7}
+        hidden = {"speaker": "a", "start": 8, "end": 11}
+        reply = {"speaker": "x", "start": 8, "end": 11}
+        other = {"speaker": "a", "start": 12, "end": 15}
+
+        def probe(left, right, duration):
+            f = [{"a": (a, duration)}, {"a": (a, 7), "x": (guest, 3)}]
+            chunks = [{"segments": z, "duration": 16} for z in [left, right]]
+            links = [{"a": "S01"}, {"a": "S01", "x": "S01"}]
+            calls = []
+
+            def encode(w, start, stop):
+                calls.append((w, start, stop))
+                return guest if start > 0 else a
+
+            recover_mixed_turn(f, chunks, links, encode, 0.55, 5)
+            self.assertEqual(links, [{"a": "S01"}, {"a": "S01", "x": "S01"}])
+            return len(calls)
+
+        pair = [first, hidden]
+        voice = [first, reply]
+        self.assertEqual(probe(pair, [first, dict(reply, start=6.9)], 10), 0)
+        self.assertEqual(probe(pair, voice + [dict(other, speaker="x")], 10), 0)
+        self.assertEqual(probe([first, dict(hidden, start=7.02)], voice, 10), 0)
+        self.assertEqual(probe(pair + [other], voice, 13), 3)
+        with patch("speaker.MAX_TURN_CHECKS", 1):
+            self.assertEqual(probe([hidden, other, first], voice, 13), 1)
 
     def test_parallel_speaker_windows_keep_order(self):
         class Fake(CamPlus):
