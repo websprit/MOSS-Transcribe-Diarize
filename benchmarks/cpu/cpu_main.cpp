@@ -121,6 +121,8 @@ struct Chunk {
         std::printf("]");
         if (suppressed)
             std::printf(",\"silent_tail_segments\":%zu", suppressed);
+        if (hints.padding_stop)
+            std::printf(",\"silent_tail_stop\":true");
         if (option("MTD_TRACE_TOKENS")) {
             std::printf(",\"token_ids\":[");
             for (size_t i = 0; i < ids.size(); ++i)
@@ -203,8 +205,7 @@ int transcribe(int argc, char **argv) {
         live[slot] = submitted++;
         auto start = Clock::now();
         const auto *pcm = wave.samples.data() + chunk.start;
-        if (a.hotwords)
-            chunk.hints.inspect(pcm, chunk.samples);
+        chunk.hints.inspect(pcm, chunk.samples, a.hotwords);
         auto prompt = audio.prompt(pcm, chunk.samples, instruction);
         chunk.enc = elapsed(start);
         chunk.prompt_tokens = prompt.size() / w.cfg.text_hidden;

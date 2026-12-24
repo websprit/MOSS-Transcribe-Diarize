@@ -850,6 +850,7 @@ def transcribe(args):
         "bwin": args.bwin,
         "chunks": len(chunks),
         "complete_eos": len(chunks),
+        "guided_padding_stops": sum(c.get("silent_tail_stop", False) for c in chunks),
         "segments": len(segments),
         "dropped_segments": sum(a["action"] == "dropped" for a in anomalies),
         "output_speakers": len({s["speaker"] for s in segments})
