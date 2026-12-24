@@ -2012,6 +2012,72 @@ PROFILE_MEETING [slots=2 kv=F16 dual=0] chunks=2
             rows = [first, row]
             self.assertEqual(cluster(rows, recurrent=True), cluster(rows))
 
+    def test_padded_exchange_can_use_a_complete_window_as_the_online_seed(self):
+        x = np.array([1.0, 0.0, 0.0])
+        y = np.array([0.25, np.sqrt(1 - 0.25**2), 0.0])
+        z = np.array([0.65, 0.0, np.sqrt(1 - 0.65**2)])
+        first = {"short": (x, 1.2), "main": (y, 4.5)}
+        second = {"resident": (y, 4.0), "return": (z, 3.75)}
+        prepared = {0: first, 40: second}
+        chunks = [
+            {
+                "offset": 0,
+                "duration": 40,
+                "segments": [
+                    {"speaker": "short", "start": 0.5, "end": 1.7},
+                    {"speaker": "main", "start": 3, "end": 8.5},
+                ],
+            },
+            {
+                "offset": 40,
+                "duration": 10,
+                "segments": [
+                    {"speaker": "resident", "start": 0.5, "end": 4.5},
+                    {"speaker": "return", "start": 5, "end": 8.75},
+                ],
+            },
+        ]
+        pcm = np.zeros(50 * SR, dtype="<i2")
+        for a, b, identity in [
+            (0.5, 2, 1),
+            (3, 5.5, 2),
+            (6, 8.5, 2),
+            (40.5, 44.5, 2),
+            (45, 48.75, 1),
+        ]:
+            pcm[round(a * SR) : round(b * SR)] = identity
+        cam = CamPlus.__new__(CamPlus)
+        cam.encode_speech = lambda p: x if p[0] == 1 else y
+        original = cluster([first, second], recurrent=True)
+        self.assertEqual(len({v for w in original for v in w.values()}), 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = Path(tmp) / "dialog.wav"
+
+            def run(data):
+                with wave.open(str(wav), "wb") as stream:
+                    stream.setparams((1, 2, SR, 0, "NONE", "NONE"))
+                    stream.writeframes(data.tobytes())
+                return cam.link(wav, chunks, prepared=prepared)
+
+            a, b = run(pcm)
+            self.assertNotEqual(a["short"], a["main"])
+            self.assertEqual(a["short"], b["return"])
+            self.assertEqual(a["main"], b["resident"])
+            # A nonzero sample, two uninterrupted turns, an orphan region,
+            # or disagreement at one end must each veto the entire change.
+            for start, end, value in [
+                (39, 39.01, 1),
+                (5.5, 6, 2),
+                (9, 9.5, 1),
+                (48, 48.75, 0),
+                (48.75 - WIN / SR, 46, 2),
+                (2, 3, 1),
+            ]:
+                data = pcm.copy()
+                data[round(start * SR) : round(end * SR)] = value
+                self.assertEqual(run(data), original, start)
+            self.assertEqual(cam.link(wav, chunks, "online", prepared=prepared), original)
+
     def test_sparse_pairs_keep_valid_numbering_and_use_configured_thresholds(self):
         a, b, c = np.eye(3)
         # Two clear voices already have independent IDs. Keep the order

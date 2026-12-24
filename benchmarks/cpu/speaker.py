@@ -257,6 +257,10 @@ class CamPlus:
                 edges=lambda w, k: self.edge_features(wav_path, chunks[w], k),
             )
 
+            replay_padded(
+                wav_path, chunks, result, links, self.encode_speech, similarity, min_seconds,
+            )
+
             def encode_turn(w, a, b):
                 with wave.open(str(wav_path), "rb") as audio:
                     audio.setpos(round(chunks[w]["offset"] * SR) + a)
@@ -1009,6 +1013,133 @@ def overlapping_anchors(segments, local, anchors):
         if s["speaker"] in anchors
         and 2 * (min(b, s["end"]) - max(a, s["start"])) > b - a
     }
+
+
+def padded_regions(pcm, chunk):
+    """Map each whole sound between 320 ms digital gaps to a single local ID."""
+    active = np.flatnonzero(pcm)
+    if not active.size:
+        return []
+    cuts = np.flatnonzero(np.diff(active) > 320 * SR // 1000) + 1
+    if cuts.size >= MAX_CROP_ANCHORS:
+        return []
+    spans = speaker_spans(pcm, chunk["segments"])
+    result = []
+    for region in np.split(active, cuts):
+        a, b = int(region[0]), int(region[-1]) + 1
+        owners = [
+            label
+            for label, times in spans.items()
+            if any(round(left * SR) < b and round(right * SR) > a for left, right in times)
+        ]
+        if b - a < SR // 4 or len(owners) != 1:
+            return []
+        result.append((owners[0], pcm[a:b]))
+    return result
+
+
+def consistent_regions(groups, encode, similarity, min_seconds):
+    """Veto the online fallback on any contradictory speaker evidence."""
+    # With only two observations of each voice, four clips of the same
+    # person can still look like two complete pairs.
+    if sum(len(g) < 3 for g in groups) > 1 or any(
+        len(g) < 2 or sum(map(len, g)) < min_seconds * SR for g in groups
+    ):
+        return False
+    vectors = []
+    for i, clips in enumerate(groups):
+        for clip in clips:
+            center = encode(clip)
+            heads = (
+                (encode(clip[:WIN]), encode(clip[-WIN:]))
+                if len(clip) > WIN
+                else (center, center)
+            )
+            vectors.append((i, (center, *heads)))
+    within = np.ones(len(groups))
+    nearest = 0.0
+    for pos, (i, left) in enumerate(vectors):
+        for j, right in vectors[:pos]:
+            scores = [float(x @ y) for x, y in zip(left, right)]
+            if not np.all(np.isfinite(scores)):
+                return False
+            if i == j:
+                within[i] = min(within[i], min(scores))
+            else:
+                nearest = max(nearest, max(scores))
+    # Charge both within-speaker distances against the nearest other voice.
+    return (
+        within.min() >= similarity
+        and nearest < LONG_MATCH
+        and sum(sorted(within)[:2]) > 1 + nearest + TURN_LEAD
+    )
+
+
+def replay_padded(wav_path, chunks, features, links, encode, similarity, min_seconds):
+    """Retry the online tracker from a complete window only on isolated speech."""
+    if len(features) != 2:
+        return
+    n = len(features[0])
+    if (
+        n != len(features[1])
+        or n < 2
+        or 2 * n >= MAX_CROP_ANCHORS
+        or all(len(set(row.values())) == n for row in links)
+        or len(set(links[0].values()) | set(links[1].values())) > n
+    ):
+        return
+    # The seed needs every voice. Each must have just one plausible partner
+    # across both windows, and one pair must satisfy the strict sparse check.
+    seed = next(
+        (
+            w
+            for w, row in enumerate(features)
+            if all(t >= PRIMARY_SECONDS for _, t in row.values())
+        ),
+        None,
+    )
+    if seed is None:
+        return
+    samples = [item for row in features for item in row.values()]
+    x = np.stack([v for v, _ in samples])
+    scores = x @ x.T
+    np.fill_diagonal(scores, 0)
+    mask = scores >= LONG_MATCH
+    if not np.all(mask.sum(axis=1) == 1) or np.any(mask[:n, :n]) or np.any(mask[n:, n:]):
+        return
+    if not any(
+        scores[i, j] >= (1 + similarity) / 2 and samples[i][1] + samples[j][1] >= min_seconds
+        for i, j in enumerate(mask[:n].argmax(axis=1))
+    ):
+        return
+    with wave.open(str(wav_path), "rb") as audio:
+        pcm = [read_chunk(audio, c) for c in chunks]
+    if not any(len(p) >= 30 * SR and not p[-30 * SR :].any() for p in pcm):
+        return
+
+    tracker = Tracker()
+    retry = [{}, {}]
+    for w in (seed, 1 - seed):
+        retry[w] = tracker.match(features[w])
+    # Matrix and single-vector products can round differently at 0.36.
+    # Verify the actual online decisions before indexing a speaker.
+    groups = {key: [] for key in retry[0].values()}
+    if len(groups) != n or set(retry[1].values()) != set(groups):
+        return
+    actual = [retry[w][local] for w, row in enumerate(features) for local in row]
+    if any(actual[i] != actual[j] for i, j in enumerate(mask[:n].argmax(axis=1))):
+        return
+    for w, chunk in enumerate(chunks):
+        regions = padded_regions(pcm[w], chunk)
+        if {local for local, _ in regions} != set(retry[w]):
+            return
+        for local, clip in regions:
+            groups[retry[w][local]].append(clip)
+    if sum(map(len, groups.values())) > MAX_CROP_ANCHORS:
+        return
+    if consistent_regions(list(groups.values()), encode, similarity, min_seconds):
+        labels = {retry[0][local]: f"S{i:02d}" for i, local in enumerate(features[0], 1)}
+        links[:] = [{local: labels[gid] for local, gid in row.items()} for row in retry]
 
 
 def confirm_sparse_pairs(items, links, similarity, min_seconds):
